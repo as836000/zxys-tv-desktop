@@ -37,9 +37,9 @@ jobs:
           "$AAPT" dump xmltree "$APK" AndroidManifest.xml | grep -i -E 'LEANBACK|HOME|com.zxys.tvdesktop|0.1.0' || true
           unzip -l "$APK" | head -n 60
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: zxys-tv-desktop-0.1.0-apk
           path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
-          continue-on-error: true
           retention-days: 7
