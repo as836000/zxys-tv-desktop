@@ -23,7 +23,7 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
-      - name: Build release APK (debug-signed for v0.1.0)
+      - name: Build release APK (debug-signed for v0.1.1)
         run: ./gradlew :app:assembleRelease --stacktrace
       - name: Verify APK
         run: |
@@ -34,12 +34,12 @@ jobs:
           AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt | sort | tail -n1)
           echo "AAPT=$AAPT"
           "$AAPT" dump badging "$APK"
-          "$AAPT" dump xmltree "$APK" AndroidManifest.xml | grep -i -E 'LEANBACK|HOME|com.zxys.tvdesktop|0.1.0' || true
+          "$AAPT" dump xmltree "$APK" AndroidManifest.xml | grep -i -E 'LEANBACK|HOME|com.zxys.tvdesktop|0.1.1' || true
           unzip -l "$APK" | head -n 60
       - uses: actions/upload-artifact@v4
         continue-on-error: true
         with:
-          name: zxys-tv-desktop-0.1.0-apk
+          name: zxys-tv-desktop-0.1.1-apk
           path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
           retention-days: 7

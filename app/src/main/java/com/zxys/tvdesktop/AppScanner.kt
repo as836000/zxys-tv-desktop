@@ -54,7 +54,8 @@ object AppScanner {
                 } catch (t: Throwable) {
                     pkg
                 }
-                val isSystem = (info.activityInfo.applicationInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                val appFlags = info.activityInfo.applicationInfo.flags
+                val isSystem = (appFlags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
                 val icon = try {
                     drawableToBitmap(info.loadIcon(pm), 144)
                 } catch (t: Throwable) {
