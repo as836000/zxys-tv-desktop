@@ -4,10 +4,8 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.net.Uri
 import android.os.Bundle
 import android.view.WindowManager
-import android.widget.VideoView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -44,12 +42,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.TransformOrigin
@@ -68,7 +68,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -156,6 +155,8 @@ private fun TvText(
     bold: Boolean = false,
     color: Color = Color.White,
     alpha: Float = 1f,
+    shadowAlpha: Float = 0.65f,
+    shadowBlur: Float = 8f,
     maxLines: Int = Int.MAX_VALUE,
     align: TextAlign = TextAlign.Start,
 ) {
@@ -167,7 +168,7 @@ private fun TvText(
             fontSize = sizeSp.sp,
             fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal,
             fontFamily = FontFamily.SansSerif,
-            shadow = Shadow(Color.Black.copy(alpha = 0.65f), Offset(0f, 2f), 8f),
+            shadow = Shadow(Color.Black.copy(alpha = shadowAlpha), Offset(0f, 3f), shadowBlur),
             textAlign = align,
         ),
         maxLines = maxLines,
@@ -192,9 +193,7 @@ private fun decodeSampledBitmap(context: Context, resId: Int, reqWidth: Int): Bi
 private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
     val context = LocalContext.current
     var group by remember { mutableStateOf(prefs.bgGroup) }
-    var mode by remember { mutableStateOf(prefs.bgMode) }
     var autoPlay by remember { mutableStateOf(prefs.autoPlay) }
-    var dynamicOn by remember { mutableStateOf(prefs.dynamicOn) }
     var smooth by remember { mutableStateOf(prefs.smoothMode) }
     var index by remember { mutableIntStateOf(prefs.wallpaperIndex.coerceIn(0, frames.lastIndex)) }
 
@@ -226,9 +225,10 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
         }
     }
 
-    // Default 11-frame carousel. Smooth mode / dynamic off / video mode all stop it.
-    LaunchedEffect(group, mode, autoPlay, dynamicOn, smooth) {
-        if (group == Prefs.BgGroup.DYNAMIC && mode == Prefs.BgMode.FRAMES && autoPlay && dynamicOn && !smooth) {
+    // v0.1.2 static-only: fixed wallpaper by default; carousel only when the
+    // Settings switch is on (default off). Smooth mode stops it.
+    LaunchedEffect(group, autoPlay, smooth) {
+        if (group == Prefs.BgGroup.DYNAMIC && autoPlay && !smooth) {
             while (true) {
                 delay(6000)
                 index = (index + 1) % frames.size
@@ -236,8 +236,6 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
             }
         }
     }
-
-    val showVideo = group == Prefs.BgGroup.DYNAMIC && mode == Prefs.BgMode.VIDEO && dynamicOn && !smooth
 
     val staticBitmap by produceState<Bitmap?>(null, smooth) {
         value = withContext(Dispatchers.IO) {
@@ -295,9 +293,7 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
     }
 
     fun setGroup(v: Prefs.BgGroup) { group = v; prefs.bgGroup = v }
-    fun setMode(v: Prefs.BgMode) { mode = v; prefs.bgMode = v }
     fun setAutoPlay(v: Boolean) { autoPlay = v; prefs.autoPlay = v }
-    fun setDynamicOn(v: Boolean) { dynamicOn = v; prefs.dynamicOn = v }
     fun setSmooth(v: Boolean) { smooth = v; prefs.smoothMode = v }
     fun setIndex(v: Int) {
         val nv = ((v % frames.size) + frames.size) % frames.size
@@ -308,30 +304,21 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
         DesktopTile("图", Color(0xFF7C3AED), "切换壁纸", "%02d %s".format(index + 1, frames[index].name)) {
             showPicker = true
         },
-        DesktopTile("‹", Color(0xFF2563EB), "上一张", "动态壁纸") {
-            setGroup(Prefs.BgGroup.DYNAMIC); setMode(Prefs.BgMode.FRAMES); setIndex(index - 1)
-            panelMessage = "已切换到上一张动态壁纸"
+        DesktopTile("‹", Color(0xFF2563EB), "上一张", "静态壁纸") {
+            setGroup(Prefs.BgGroup.DYNAMIC); setIndex(index - 1)
+            panelMessage = "已切换到上一张静态壁纸"
         },
-        DesktopTile("›", Color(0xFF2563EB), "下一张", "动态壁纸") {
-            setGroup(Prefs.BgGroup.DYNAMIC); setMode(Prefs.BgMode.FRAMES); setIndex(index + 1)
-            panelMessage = "已切换到下一张动态壁纸"
-        },
-        DesktopTile("动", Color(0xFF0891B2), "动态背景", if (dynamicOn) "开" else "关") {
-            setDynamicOn(!dynamicOn)
-            panelMessage = if (dynamicOn) "动态背景已开" else "动态背景已关（停在当前画面）"
+        DesktopTile("›", Color(0xFF2563EB), "下一张", "静态壁纸") {
+            setGroup(Prefs.BgGroup.DYNAMIC); setIndex(index + 1)
+            panelMessage = "已切换到下一张静态壁纸"
         },
         DesktopTile("轮", Color(0xFF059669), "自动轮播", if (autoPlay) "开" else "关") {
             setAutoPlay(!autoPlay)
             panelMessage = if (autoPlay) "自动轮播已开（每6秒换一张）" else "自动轮播已关"
         },
-        DesktopTile("播", Color(0xFFD97706), "动态方式", if (mode == Prefs.BgMode.FRAMES) "画面轮播" else "视频循环") {
-            val next = if (mode == Prefs.BgMode.FRAMES) Prefs.BgMode.VIDEO else Prefs.BgMode.FRAMES
-            setMode(next)
-            panelMessage = if (next == Prefs.BgMode.VIDEO) "已切换为视频循环（静音）" else "已切换为画面轮播"
-        },
         DesktopTile("畅", Color(0xFFDB2777), "老电视流畅模式", if (smooth) "开" else "关") {
             setSmooth(!smooth)
-            panelMessage = if (smooth) "流畅模式已开：停轮播和视频，焦点框加粗" else "流畅模式已关"
+            panelMessage = if (smooth) "流畅模式已开：停轮播，焦点框加粗" else "流畅模式已关"
         },
         DesktopTile("壳", Color(0xFF4F46E5), "播放器壳", "打开") {
             val ok = PlayerShell.open(context)
@@ -354,31 +341,8 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
     val dateText = "${cal.get(Calendar.MONTH) + 1}月${cal.get(Calendar.DAY_OF_MONTH)}日 星期${weekDays[cal.get(Calendar.DAY_OF_WEEK) - 1]}"
 
     Box(modifier = Modifier.fillMaxSize().background(Color(0xFF0B1026))) {
-        // ---- Fullscreen wallpaper stage (16:9 TV). Only the current frame is composed/decoded. ----
-        if (showVideo) {
-            val videoUri = remember {
-                Uri.parse("android.resource://${context.packageName}/${R.raw.wallpaper}")
-            }
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = { ctx ->
-                    VideoView(ctx).apply {
-                        isFocusable = false
-                        isFocusableInTouchMode = false
-                        setVideoURI(videoUri)
-                        setOnPreparedListener { mp ->
-                            mp.isLooping = true
-                            mp.setVolume(0f, 0f)
-                            start()
-                        }
-                        setOnErrorListener { _, _, _ -> true }
-                    }
-                },
-                update = { vv ->
-                    if (!vv.isPlaying) runCatching { vv.start() }
-                },
-            )
-        } else if (group == Prefs.BgGroup.STATIC) {
+        // ---- Fullscreen static wallpaper stage (16:9 TV). v0.1.2: static only, no video. ----
+        if (group == Prefs.BgGroup.STATIC) {
             val bmp = staticBitmap
             if (bmp != null) {
                 Image(
@@ -404,19 +368,72 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
             )
         }
 
+        // Faint deep-blue radial wash from the top-left corner (over wallpaper,
+        // behind text). Full-screen draw, so it has no rectangle edges; it fades
+        // to transparent well before mid-screen. Keeps the weather readable
+        // even on the brightest frame without bringing back any frame/box.
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .drawBehind {
+                    val deep = Color(0xFF0A1E4E)
+                    drawRect(
+                        brush = Brush.radialGradient(
+                            colorStops = arrayOf(
+                                0f to deep.copy(alpha = 0.46f),
+                                0.55f to deep.copy(alpha = 0.28f),
+                                1f to Color.Transparent,
+                            ),
+                            center = Offset(0f, 0f),
+                            radius = size.width * 0.55f,
+                        ),
+                    )
+                },
+        )
+
         // ---- Home content: bare text + bare icons on the wallpaper, no card frames, no pill ----
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(horizontal = 56.dp, vertical = 44.dp),
         ) {
-            // Top-left clock / date / sample weather: pure text, no backing rectangle.
-            Column(modifier = Modifier.padding(start = 4.dp)) {
-                TvText(timeText, if (smooth) 72 else 64, bold = true)
-                Spacer(modifier = Modifier.height(4.dp))
-                TvText(dateText, if (smooth) 27 else 24)
-                TvText("示例城市 24° 晴 · 最高26° 最低18°", if (smooth) 23 else 20, alpha = 0.95f)
-                TvText("明日多云 19-24° · 示意天气 · 非真实数据", if (smooth) 21 else 18, alpha = 0.9f)
+            // Top-left clock / date / sample weather: still frameless text, but the
+            // weather lines get warm-gold emphasis, deeper shadows and a very faint
+            // deep-blue gradient wash behind the whole text cluster that fades out
+            // (no border, no rounded box) so white-on-bright-cyan stays readable.
+            // Clock and date stay plain white as before.
+            Box(modifier = Modifier.padding(start = 4.dp)) {
+                Column {
+                    TvText(timeText, if (smooth) 72 else 64, bold = true)
+                    Spacer(modifier = Modifier.height(4.dp))
+                    TvText(dateText, if (smooth) 27 else 24)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        SunIcon(modifier = Modifier.size(36.dp))
+                        Spacer(modifier = Modifier.width(10.dp))
+                        TvText("示例城市", if (smooth) 24 else 21, shadowAlpha = 0.85f, shadowBlur = 12f)
+                        Spacer(modifier = Modifier.width(12.dp))
+                        TvText("24°", if (smooth) 38 else 33, bold = true, color = Color(0xFFFFD166), shadowAlpha = 0.85f, shadowBlur = 12f)
+                        Spacer(modifier = Modifier.width(10.dp))
+                        TvText("晴", if (smooth) 25 else 22, bold = true, color = Color(0xFFFFE3A3), shadowAlpha = 0.85f, shadowBlur = 12f)
+                        Spacer(modifier = Modifier.width(14.dp))
+                        TvText("最高", if (smooth) 21 else 18, color = Color(0xFFFFC9A3), shadowAlpha = 0.85f, shadowBlur = 12f)
+                        Spacer(modifier = Modifier.width(4.dp))
+                        TvText("26°", if (smooth) 24 else 21, bold = true, color = Color(0xFFFFB37C), shadowAlpha = 0.85f, shadowBlur = 12f)
+                        Spacer(modifier = Modifier.width(12.dp))
+                        TvText("最低", if (smooth) 21 else 18, color = Color(0xFFCFE8FF), shadowAlpha = 0.85f, shadowBlur = 12f)
+                        Spacer(modifier = Modifier.width(4.dp))
+                        TvText("18°", if (smooth) 24 else 21, bold = true, color = Color(0xFFA5D8FF), shadowAlpha = 0.85f, shadowBlur = 12f)
+                    }
+                    Spacer(modifier = Modifier.height(5.dp))
+                    TvText(
+                        "明日多云 19-24° · 示意天气 · 非真实数据",
+                        if (smooth) 22 else 19,
+                        color = Color(0xFFEAF6FF),
+                        shadowAlpha = 0.85f,
+                        shadowBlur = 12f,
+                    )
+                }
             }
 
             Spacer(modifier = Modifier.weight(1f))
@@ -483,10 +500,9 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                 pickerFirstRequester = pickerFirstFr,
                 onPickFrame = { i ->
                     setGroup(Prefs.BgGroup.DYNAMIC)
-                    setMode(Prefs.BgMode.FRAMES)
                     setIndex(i)
                     showPicker = false
-                    panelMessage = "已切换壁纸：%02d %s（原生 2340×1080 横版源）".format(i + 1, frames[i].name)
+                    panelMessage = "已切换壁纸：%02d %s（原生 2340×1080 横版静态帧）".format(i + 1, frames[i].name)
                 },
                 onPickStatic = {
                     setGroup(Prefs.BgGroup.STATIC)
@@ -499,6 +515,27 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                 },
             )
         }
+    }
+}
+
+@Composable
+private fun SunIcon(modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val c = center
+        val r = size.minDimension / 2f
+        val ray = Color(0xFFFFC94D)
+        for (i in 0 until 8) {
+            withTransform({ rotate(degrees = i * 45f, pivot = c) }) {
+                drawRoundRect(
+                    color = ray,
+                    topLeft = Offset(c.x - r * 0.09f, c.y - r * 1.02f),
+                    size = Size(r * 0.18f, r * 0.40f),
+                    cornerRadius = CornerRadius(r * 0.09f, r * 0.09f),
+                )
+            }
+        }
+        drawCircle(color = Color(0xFFFFD166), radius = r * 0.54f, center = c)
+        drawCircle(color = Color(0xFFFFE08A), radius = r * 0.36f, center = c)
     }
 }
 
@@ -690,7 +727,7 @@ private fun SettingsPopup(
             if (showPicker) {
                 TvText("选择壁纸（点一张切换，返回回到桌面设置）", 24, bold = true)
                 TvText(
-                    "动态壁纸为原生 2340×1080 横版源文件（11 帧同场景）；内置静态为横版尺寸放大图（不是原生8K）。",
+                    "壁纸为原生 2340×1080 横版静态帧（共 11 张，本版起只有静态壁纸、无视频文件）；内置静态为横版尺寸放大图（不是原生8K）。",
                     17, alpha = 0.85f,
                 )
                 Spacer(modifier = Modifier.height(12.dp))
@@ -747,7 +784,7 @@ private fun SettingsPopup(
             } else {
                 if (category == SettingsCategory.DESKTOP) {
                     TvText(
-                        "动态壁纸为原生 2340×1080 源；内置静态继续标尺寸放大、非原生8K。",
+                        "壁纸为原生 2340×1080 静态帧；内置静态继续标尺寸放大、非原生8K。本版只有静态壁纸，无视频文件。",
                         17, alpha = 0.85f,
                     )
                     Spacer(modifier = Modifier.height(10.dp))
