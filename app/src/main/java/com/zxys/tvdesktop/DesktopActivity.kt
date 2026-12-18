@@ -1,6 +1,17 @@
 package com.zxys.tvdesktop
 
 import android.content.Context
+import android.Manifest
+import android.content.pm.PackageManager
+import android.graphics.Matrix
+import android.location.Geocoder
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
+import android.net.Uri
+import android.os.Build
+import android.os.SystemClock
+import android.provider.Settings
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -9,6 +20,8 @@ import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -38,6 +51,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -46,17 +60,24 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -69,14 +90,25 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.lifecycleScope
+import androidx.core.content.ContextCompat
+import androidx.exifinterface.media.ExifInterface
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import kotlin.coroutines.resume
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.math.roundToInt
+import org.json.JSONObject
 
 private data class Frame(val name: String, val resId: Int)
 
@@ -189,13 +221,296 @@ private fun decodeSampledBitmap(context: Context, resId: Int, reqWidth: Int): Bi
     }
 }
 
+
+// ---------- Custom wallpaper (SAF-picked image, processed to a 1920x1080 JPEG) ----------
+
+private fun customWallpaperFile(context: Context): File = File(context.filesDir, "custom_wallpaper.jpg")
+
+private fun decodeSampledBitmapFromFile(path: String, reqWidth: Int): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(path, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    var sample = 1
+    while (bounds.outWidth / (sample * 2) >= reqWidth) sample *= 2
+    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+    return try {
+        BitmapFactory.decodeFile(path, opts)
+    } catch (t: Throwable) {
+        null
+    }
+}
+
+/**
+ * Copies a SAF-picked image into internal storage as a 1920x1080 16:9 JPEG:
+ * EXIF rotation applied, center-cropped (cover, never stretched), sampled decode
+ * so only one manageable bitmap is alive. Returns false on any failure; the
+ * previously selected wallpaper is left untouched by the caller in that case.
+ */
+private fun saveCustomWallpaper(context: Context, uri: Uri): Boolean {
+    return try {
+        val resolver = context.contentResolver
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, boundsOpts) } ?: return false
+        if (boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) return false
+
+        var degrees = 0
+        try {
+            resolver.openInputStream(uri)?.use { input ->
+                val exif = ExifInterface(input)
+                degrees = when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+                    ExifInterface.ORIENTATION_ROTATE_90 -> 90
+                    ExifInterface.ORIENTATION_ROTATE_180 -> 180
+                    ExifInterface.ORIENTATION_ROTATE_270 -> 270
+                    else -> 0
+                }
+            }
+        } catch (t: Throwable) {
+            degrees = 0
+        }
+
+        val maxDim = maxOf(boundsOpts.outWidth, boundsOpts.outHeight)
+        var sample = 1
+        while (maxDim / (sample * 2) >= 2048) sample *= 2
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        var bmp = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) } ?: return false
+
+        if (degrees != 0) {
+            val m = Matrix().apply { postRotate(degrees.toFloat()) }
+            val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+            if (rotated !== bmp) bmp.recycle()
+            bmp = rotated
+        }
+
+        val targetW = 1920
+        val targetH = 1080
+        var cropW = bmp.width
+        var cropH = bmp.width * 9 / 16
+        if (cropH > bmp.height || cropH <= 0) {
+            cropH = bmp.height
+            cropW = bmp.height * 16 / 9
+        }
+        if (cropW <= 0 || cropH <= 0) {
+            bmp.recycle()
+            return false
+        }
+        val cx = ((bmp.width - cropW) / 2).coerceAtLeast(0)
+        val cy = ((bmp.height - cropH) / 2).coerceAtLeast(0)
+        val cropped = Bitmap.createBitmap(bmp, cx, cy, cropW, cropH)
+        if (cropped !== bmp) bmp.recycle()
+        val scaled = Bitmap.createScaledBitmap(cropped, targetW, targetH, true)
+        if (scaled !== cropped) cropped.recycle()
+
+        val tmp = File(context.filesDir, "custom_wallpaper.jpg.tmp")
+        val ok = FileOutputStream(tmp).use { out -> scaled.compress(Bitmap.CompressFormat.JPEG, 88, out) }
+        scaled.recycle()
+        if (!ok) {
+            tmp.delete()
+            return false
+        }
+        val outFile = customWallpaperFile(context)
+        if (outFile.exists()) outFile.delete()
+        tmp.renameTo(outFile)
+    } catch (t: Throwable) {
+        false
+    }
+}
+
+// ---------- Real weather (Open-Meteo, opt-in; coarse location only) ----------
+
+private enum class WxKind { SUN, CLOUD_SUN, CLOUD, FOG, RAIN, SNOW, THUNDER }
+
+private data class WeatherData(
+    val city: String,
+    val temp: Int,
+    val code: Int,
+    val high: Int,
+    val low: Int,
+    val tomorrowCode: Int,
+    val tomorrowHigh: Int,
+    val tomorrowLow: Int,
+    val updatedAt: Long,
+)
+
+private fun wxKind(code: Int): WxKind = when (code) {
+    0 -> WxKind.SUN
+    1 -> WxKind.CLOUD_SUN
+    2, 3 -> WxKind.CLOUD
+    45, 48 -> WxKind.FOG
+    51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82 -> WxKind.RAIN
+    71, 73, 75, 77, 85, 86 -> WxKind.SNOW
+    95, 96, 99 -> WxKind.THUNDER
+    else -> WxKind.CLOUD
+}
+
+private fun wxLabel(code: Int): String = when (wxKind(code)) {
+    WxKind.SUN -> "晴"
+    WxKind.CLOUD_SUN -> "多云"
+    WxKind.CLOUD -> if (code == 3) "阴" else "多云"
+    WxKind.FOG -> "雾"
+    WxKind.RAIN -> if (code in listOf(51, 53, 55, 56, 57)) "毛毛雨" else "雨"
+    WxKind.SNOW -> "雪"
+    WxKind.THUNDER -> "雷雨"
+}
+
+private fun weatherToJson(w: WeatherData): String = JSONObject().apply {
+    put("city", w.city)
+    put("temp", w.temp)
+    put("code", w.code)
+    put("high", w.high)
+    put("low", w.low)
+    put("tomorrowCode", w.tomorrowCode)
+    put("tomorrowHigh", w.tomorrowHigh)
+    put("tomorrowLow", w.tomorrowLow)
+    put("updatedAt", w.updatedAt)
+}.toString()
+
+private fun weatherFromJson(raw: String?): WeatherData? {
+    if (raw.isNullOrBlank()) return null
+    return try {
+        val o = JSONObject(raw)
+        WeatherData(
+            city = o.optString("city", "当前位置"),
+            temp = o.getInt("temp"),
+            code = o.getInt("code"),
+            high = o.getInt("high"),
+            low = o.getInt("low"),
+            tomorrowCode = o.optInt("tomorrowCode", o.getInt("code")),
+            tomorrowHigh = o.optInt("tomorrowHigh", o.getInt("high")),
+            tomorrowLow = o.optInt("tomorrowLow", o.getInt("low")),
+            updatedAt = o.getLong("updatedAt"),
+        )
+    } catch (t: Throwable) {
+        null
+    }
+}
+
+private suspend fun locateOnce(context: Context): Location? = suspendCancellableCoroutine { cont ->
+    val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+    if (lm == null) {
+        cont.resume(null)
+        return@suspendCancellableCoroutine
+    }
+    var best: Location? = null
+    for (provider in listOf(LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER, LocationManager.GPS_PROVIDER)) {
+        try {
+            val l = lm.getLastKnownLocation(provider)
+            if (l != null && (best == null || l.time > best!!.time)) best = l
+        } catch (t: Throwable) {
+            // permission/provider race: ignore, single-update below may still work
+        }
+    }
+    if (best != null) {
+        cont.resume(best)
+        return@suspendCancellableCoroutine
+    }
+    var done = false
+    val listener = object : LocationListener {
+        override fun onLocationChanged(location: Location) {
+            if (!done) {
+                done = true
+                if (cont.isActive) cont.resume(location)
+            }
+        }
+
+        override fun onProviderEnabled(provider: String) = Unit
+        override fun onProviderDisabled(provider: String) = Unit
+    }
+    var requested = false
+    for (provider in listOf(LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER)) {
+        try {
+            @Suppress("DEPRECATION")
+            lm.requestSingleUpdate(provider, listener, android.os.Looper.getMainLooper())
+            requested = true
+        } catch (t: Throwable) {
+            // try next provider
+        }
+    }
+    if (!requested) {
+        done = true
+        if (cont.isActive) cont.resume(null)
+        return@suspendCancellableCoroutine
+    }
+    android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+        if (!done) {
+            done = true
+            if (cont.isActive) cont.resume(null)
+        }
+    }, 8000)
+    cont.invokeOnCancellation {
+        try {
+            lm.removeUpdates(listener)
+        } catch (t: Throwable) {
+            // already gone
+        }
+    }
+}
+
+private suspend fun fetchRealWeather(context: Context): WeatherData = withContext(Dispatchers.IO) {
+    val loc = locateOnce(context) ?: throw IllegalStateException("定位未取到")
+    var city: String? = null
+    try {
+        @Suppress("DEPRECATION")
+        val list = Geocoder(context, Locale.getDefault()).getFromLocation(loc.latitude, loc.longitude, 1)
+        val a = list?.firstOrNull()
+        city = a?.locality?.takeIf { it.isNotBlank() }
+            ?: a?.subAdminArea?.takeIf { it.isNotBlank() }
+            ?: a?.adminArea?.takeIf { it.isNotBlank() }
+    } catch (t: Throwable) {
+        city = null
+    }
+    val urlStr = "https://api.open-meteo.com/v1/forecast?latitude=${loc.latitude}&longitude=${loc.longitude}" +
+        "&current_weather=true&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=3"
+    val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+        connectTimeout = 10000
+        readTimeout = 15000
+        requestMethod = "GET"
+        setRequestProperty("User-Agent", "zxys-tv-desktop/0.1.2")
+    }
+    val text = conn.inputStream.bufferedReader().use { it.readText() }
+    if (conn.responseCode != 200) throw IllegalStateException("天气服务返回 ${conn.responseCode}")
+    val root = JSONObject(text)
+    val cur = root.optJSONObject("current_weather") ?: throw IllegalStateException("天气数据不完整")
+    val temp = cur.getDouble("temperature").roundToInt()
+    val code = if (cur.has("weather_code")) cur.getInt("weather_code") else cur.optInt("weathercode", 3)
+    val daily = root.optJSONObject("daily") ?: throw IllegalStateException("天气预报不完整")
+    fun dailyInt(name: String, idx: Int, fallback: Int): Int {
+        val arr = daily.optJSONArray(name) ?: return fallback
+        return if (idx < arr.length() && !arr.isNull(idx)) arr.optDouble(idx).roundToInt() else fallback
+    }
+    fun dailyCode(idx: Int, fallback: Int): Int {
+        val arr = daily.optJSONArray("weather_code") ?: return fallback
+        return if (idx < arr.length() && !arr.isNull(idx)) arr.optInt(idx) else fallback
+    }
+    WeatherData(
+        city = city ?: "当前位置",
+        temp = temp,
+        code = code,
+        high = dailyInt("temperature_2m_max", 0, temp),
+        low = dailyInt("temperature_2m_min", 0, temp),
+        tomorrowCode = dailyCode(1, code),
+        tomorrowHigh = dailyInt("temperature_2m_max", 1, dailyInt("temperature_2m_max", 0, temp)),
+        tomorrowLow = dailyInt("temperature_2m_min", 1, dailyInt("temperature_2m_min", 0, temp)),
+        updatedAt = System.currentTimeMillis(),
+    )
+}
+
 @Composable
 private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
     val context = LocalContext.current
-    var group by remember { mutableStateOf(prefs.bgGroup) }
+    var kind by remember { mutableStateOf(prefs.bgKind) }
     var autoPlay by remember { mutableStateOf(prefs.autoPlay) }
     var smooth by remember { mutableStateOf(prefs.smoothMode) }
-    var index by remember { mutableIntStateOf(prefs.wallpaperIndex.coerceIn(0, frames.lastIndex)) }
+    var customExists by remember { mutableStateOf(customWallpaperFile(context).exists()) }
+    var customVersion by remember { mutableIntStateOf(0) }
+    var index by remember {
+        mutableIntStateOf(
+            if (prefs.bgKind == Prefs.BgKind.CUSTOM && customWallpaperFile(context).exists()) {
+                frames.size
+            } else {
+                prefs.wallpaperIndex.coerceIn(0, frames.lastIndex)
+            }
+        )
+    }
 
     var showSettings by remember { mutableStateOf(false) }
     var category by remember { mutableStateOf(SettingsCategory.DESKTOP) }
@@ -203,6 +518,148 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
     var hasOpenedSettings by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     var panelMessage by remember { mutableStateOf<String?>(null) }
+    var showManageHome by remember { mutableStateOf(false) }
+    var actionApp by remember { mutableStateOf<TvApp?>(null) }
+    var actionFromHome by remember { mutableStateOf(false) }
+    var wasAction by remember { mutableStateOf(false) }
+    var saverMinutes by remember { mutableIntStateOf(prefs.saverMinutes) }
+    var saverOn by remember { mutableStateOf(false) }
+    var lastInteract by remember { mutableStateOf(SystemClock.uptimeMillis()) }
+    var weatherEnabled by remember { mutableStateOf(prefs.weatherEnabled) }
+    var weatherData by remember { mutableStateOf(weatherFromJson(prefs.weatherCacheJson)) }
+    var weatherBusy by remember { mutableStateOf(false) }
+    var homeCustomized by remember { mutableStateOf(prefs.homeCustomized) }
+    var homePins by remember { mutableStateOf(prefs.homePins) }
+    var isDefaultHome by remember { mutableStateOf(false) }
+    var showHomePrompt by remember { mutableStateOf(false) }
+    val homePromptConfirmFr = remember { FocusRequester() }
+    var promptFocused by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+
+    fun appKeyOf(app: TvApp): String = "${app.packageName}/${app.className}"
+    fun hasLocationPerm(): Boolean =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+    fun fetchWeatherNow() {
+        if (weatherBusy) return
+        weatherBusy = true
+        scope.launch {
+            try {
+                val data = withTimeoutOrNull(35_000) {
+                    withContext(Dispatchers.IO) { fetchRealWeather(context) }
+                } ?: throw IllegalStateException("定位或网络超时，继续显示上次结果")
+                weatherData = data
+                prefs.weatherCacheJson = weatherToJson(data)
+                panelMessage = "天气已更新：${data.city} ${data.temp}° ${wxLabel(data.code)}"
+            } catch (t: Throwable) {
+                panelMessage = "天气更新失败：${t.message ?: "网络或定位异常"}，${if (weatherData != null) "继续显示上次缓存" else "仍显示示意天气"}"
+            } finally {
+                weatherBusy = false
+            }
+        }
+    }
+
+    val locationPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) {
+            weatherEnabled = true
+            prefs.weatherEnabled = true
+            fetchWeatherNow()
+        } else {
+            weatherEnabled = false
+            prefs.weatherEnabled = false
+            panelMessage = "未获得定位权限，已退回示意天气"
+        }
+    }
+
+    fun ensureWeatherOn() {
+        if (hasLocationPerm()) {
+            weatherEnabled = true
+            prefs.weatherEnabled = true
+            fetchWeatherNow()
+        } else {
+            locationPermLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
+        }
+    }
+
+    val customPickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val uri = result.data?.data
+        if (result.resultCode == android.app.Activity.RESULT_OK && uri != null) {
+            scope.launch {
+                panelMessage = "正在处理壁纸…"
+                val ok = withContext(Dispatchers.IO) { saveCustomWallpaper(context, uri) }
+                if (ok) {
+                    customExists = true
+                    customVersion++
+                    kind = Prefs.BgKind.CUSTOM
+                    prefs.bgKind = Prefs.BgKind.CUSTOM
+                    index = frames.size
+                    panelMessage = "我的壁纸已设置（中心裁剪 16:9）"
+                } else {
+                    panelMessage = "图片无法使用（格式不支持或文件损坏），已保持当前壁纸不变"
+                }
+            }
+        } else {
+            panelMessage = "未选择图片，壁纸未变化"
+        }
+    }
+
+    fun launchCustomPicker() {
+        val primary = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            type = "image/*"
+            addCategory(Intent.CATEGORY_OPENABLE)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+        }
+        try {
+            customPickerLauncher.launch(primary)
+        } catch (t: Throwable) {
+            try {
+                val fb = Intent(Intent.ACTION_GET_CONTENT).apply {
+                    type = "image/*"
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                }
+                customPickerLauncher.launch(fb)
+            } catch (t2: Throwable) {
+                panelMessage = "打不开图片选择器，无法设置自定义壁纸"
+            }
+        }
+    }
+
+    val homeRoleLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { _ ->
+        isDefaultHome = HomeManager.isDefaultHome(context)
+        showHomePrompt = false
+        message = if (isDefaultHome) {
+            "已设为默认桌面：开机、按主页键直接打开这里"
+        } else {
+            "未设为默认桌面，可在设置里随时再设"
+        }
+    }
+
+    fun requestDefaultHome(fromPrompt: Boolean) {
+        prefs.homePromptShown = true
+        showHomePrompt = false
+        if (HomeManager.isDefaultHome(context)) {
+            isDefaultHome = true
+            val doneMsg = "已经是默认桌面了：开机、按主页键直接打开这里"
+            if (fromPrompt) message = doneMsg else panelMessage = doneMsg
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val roleIntent = HomeManager.createHomeRoleIntent(context)
+            if (roleIntent != null) {
+                try {
+                    homeRoleLauncher.launch(roleIntent)
+                    return
+                } catch (t: Throwable) {
+                    // fall through to system HOME settings
+                }
+            }
+        }
+        val ok = HomeManager.openHomeSettings(context)
+        if (!ok) {
+            val failMsg = "打不开系统默认桌面设置，请到系统设置里选择本桌面"
+            if (fromPrompt) message = failMsg else panelMessage = failMsg
+        }
+    }
 
     var nowMillis by remember { mutableStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
@@ -226,13 +683,37 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
     }
 
     // v0.1.2 static-only: fixed wallpaper by default; carousel only when the
-    // Settings switch is on (default off). Smooth mode stops it.
-    LaunchedEffect(group, autoPlay, smooth) {
-        if (group == Prefs.BgGroup.DYNAMIC && autoPlay && !smooth) {
+    // Settings switch is on (default off). Smooth mode stops it. The custom
+    // wallpaper (sentinel index == frames.size) joins the rotation when present.
+    LaunchedEffect(kind, autoPlay, smooth, customExists) {
+        if (kind != Prefs.BgKind.STATIC && autoPlay && !smooth) {
             while (true) {
                 delay(6000)
-                index = (index + 1) % frames.size
-                prefs.wallpaperIndex = index
+                val total = frames.size + if (customExists) 1 else 0
+                index = (index + 1) % total
+                if (index < frames.size) prefs.wallpaperIndex = index
+            }
+        }
+    }
+
+    // Idle screensaver: checked every second, home only (never over Settings).
+    LaunchedEffect(saverMinutes, showSettings) {
+        while (true) {
+            delay(1000)
+            if (saverMinutes > 0 && !showSettings && !saverOn &&
+                SystemClock.uptimeMillis() - lastInteract >= saverMinutes * 60000L
+            ) {
+                saverOn = true
+            }
+        }
+    }
+
+    // Startup: refresh real weather in the background only when enabled and stale (>1h).
+    LaunchedEffect(Unit) {
+        if (weatherEnabled) {
+            val wd = weatherData
+            if ((wd == null || System.currentTimeMillis() - wd.updatedAt > 3600000L) && hasLocationPerm()) {
+                fetchWeatherNow()
             }
         }
     }
@@ -242,22 +723,82 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
             decodeSampledBitmap(context, R.drawable.static_bg, if (smooth) 1280 else 1920)
         }
     }
+    val customBitmap by produceState<Bitmap?>(null, customVersion, smooth, customExists) {
+        value = if (customExists) {
+            withContext(Dispatchers.IO) {
+                decodeSampledBitmapFromFile(customWallpaperFile(context).absolutePath, if (smooth) 1280 else 1920)
+            }
+        } else {
+            null
+        }
+    }
 
-    // Home shows at most 5 app icons: third-party/user apps first (name order), system apps only fill gaps.
-    // AppScanner already sorts third-party before system, then by label; make the rule explicit here.
+    // Home shows at most 5 app icons. Default (never customized): the installed
+    // player shell (com.linas.tvplayer.next, detected only — never bundled) is
+    // pinned first, then third-party apps by name, then system apps fill gaps.
+    // Once the user pins/orders icons, their order wins exactly (max 5).
     val thirdPartyApps = remember(apps) { apps.filter { !it.isSystem } }
     val systemApps = remember(apps) { apps.filter { it.isSystem } }
-    val homeApps = remember(apps) { (thirdPartyApps + systemApps).take(5) }
+    val appByKey = remember(apps) { apps.associateBy { appKeyOf(it) } }
+    val defaultHomeApps = remember(apps) {
+        val shell = apps.firstOrNull { it.packageName == "com.linas.tvplayer.next" }
+        val rest = apps.filter { it.packageName != "com.linas.tvplayer.next" }
+        buildList<TvApp> {
+            shell?.let { add(it) }
+            addAll(rest)
+        }.take(5)
+    }
+    val homeApps = remember(apps, homeCustomized, homePins) {
+        if (homeCustomized) homePins.mapNotNull { appByKey[it] }.take(5) else defaultHomeApps
+    }
+    fun effectiveHomeKeys(): List<String> = homeApps.map { appKeyOf(it) }
+    fun resolvedPinCount(): Int = homePins.count { appByKey.containsKey(it) }
+    fun persistHomePins(keys: List<String>) {
+        val cleaned = keys.take(5)
+        homeCustomized = true
+        homePins = cleaned
+        prefs.homeCustomized = true
+        prefs.homePins = cleaned
+    }
+    fun pinToggle(app: TvApp): String {
+        val key = appKeyOf(app)
+        val keys = effectiveHomeKeys().toMutableList()
+        return if (keys.contains(key)) {
+            keys.remove(key)
+            persistHomePins(keys)
+            "已从首页移除「${app.label}」"
+        } else if (keys.size >= 5) {
+            "首页最多放 5 个应用，请先移除一个"
+        } else {
+            keys.add(key)
+            persistHomePins(keys)
+            "已固定「${app.label}」到首页"
+        }
+    }
+    fun moveHomeApp(app: TvApp, dir: Int): String {
+        val key = appKeyOf(app)
+        val keys = effectiveHomeKeys().toMutableList()
+        val idx = keys.indexOf(key)
+        if (idx < 0) return "该应用不在首页"
+        val target = (idx + dir).coerceIn(0, keys.lastIndex)
+        if (target == idx) return if (dir < 0) "已经在最前面了" else "已经在最后面了"
+        keys.removeAt(idx)
+        keys.add(target, key)
+        persistHomePins(keys)
+        return "已移动「${app.label}」"
+    }
 
     val firstAppFr = remember { FocusRequester() }
     val settingsBtnFr = remember { FocusRequester() }
     val tabRequesters = remember { List(4) { FocusRequester() } }
     val firstTileFr = remember { FocusRequester() }
     val pickerFirstFr = remember { FocusRequester() }
+    val manageFirstFr = remember { FocusRequester() }
     var wasPicker by remember { mutableStateOf(false) }
 
     LaunchedEffect(showSettings) {
         if (showSettings) {
+            isDefaultHome = HomeManager.isDefaultHome(context)
             hasOpenedSettings = true
             panelMessage = null
             delay(140)
@@ -271,8 +812,8 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
             }
         }
     }
-    LaunchedEffect(homeApps.isNotEmpty(), showSettings) {
-        if (!showSettings && homeApps.isNotEmpty()) {
+    LaunchedEffect(homeApps.isNotEmpty(), showSettings, showHomePrompt) {
+        if (!showSettings && !showHomePrompt && homeApps.isNotEmpty()) {
             delay(150)
             runCatching { firstAppFr.requestFocus() }
         }
@@ -288,11 +829,53 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
         wasPicker = showPicker
     }
 
-    BackHandler(enabled = showSettings) {
-        if (showPicker) showPicker = false else showSettings = false
+    // Checked just after the first frame so the desktop itself opens instantly.
+    // Shown once ever; deferring never nags again (the Settings entry remains).
+    LaunchedEffect(Unit) {
+        delay(450)
+        val def = HomeManager.isDefaultHome(context)
+        isDefaultHome = def
+        if (!def && !prefs.homePromptShown) showHomePrompt = true
+    }
+    LaunchedEffect(showHomePrompt) {
+        if (showHomePrompt) {
+            delay(140)
+            runCatching { homePromptConfirmFr.requestFocus() }
+        } else if (!showSettings) {
+            delay(90)
+            if (homeApps.isNotEmpty()) runCatching { firstAppFr.requestFocus() }
+        }
     }
 
-    fun setGroup(v: Prefs.BgGroup) { group = v; prefs.bgGroup = v }
+    LaunchedEffect(actionApp) {
+        if (actionApp == null && wasAction) {
+            delay(90)
+            if (actionFromHome) {
+                if (homeApps.isNotEmpty()) runCatching { firstAppFr.requestFocus() }
+                else runCatching { settingsBtnFr.requestFocus() }
+            } else {
+                runCatching { tabRequesters[category.ordinal].requestFocus() }
+            }
+        }
+        wasAction = actionApp != null
+    }
+
+    BackHandler(enabled = showSettings) {
+        when {
+            showManageHome -> showManageHome = false
+            showPicker -> showPicker = false
+            else -> showSettings = false
+        }
+    }
+    BackHandler(enabled = actionApp != null) {
+        actionApp = null
+    }
+    BackHandler(enabled = showHomePrompt && !showSettings) {
+        prefs.homePromptShown = true
+        showHomePrompt = false
+    }
+
+    fun setKind(v: Prefs.BgKind) { kind = v; prefs.bgKind = v }
     fun setAutoPlay(v: Boolean) { autoPlay = v; prefs.autoPlay = v }
     fun setSmooth(v: Boolean) { smooth = v; prefs.smoothMode = v }
     fun setIndex(v: Int) {
@@ -300,38 +883,102 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
         index = nv; prefs.wallpaperIndex = nv
     }
 
-    val desktopTiles = listOf(
-        DesktopTile("图", Color(0xFF7C3AED), "切换壁纸", "%02d %s".format(index + 1, frames[index].name)) {
+    val framePos = index.coerceIn(0, frames.lastIndex)
+    val switchValue = when {
+        kind == Prefs.BgKind.STATIC -> "内置静态横版"
+        kind == Prefs.BgKind.CUSTOM && index >= frames.size -> "我的壁纸"
+        else -> "%02d %s".format(framePos + 1, frames[framePos].name)
+    }
+    val desktopTiles = mutableListOf(
+        DesktopTile("图", Color(0xFF7C3AED), "切换壁纸", switchValue) {
             showPicker = true
         },
-        DesktopTile("‹", Color(0xFF2563EB), "上一张", "静态壁纸") {
-            setGroup(Prefs.BgGroup.DYNAMIC); setIndex(index - 1)
-            panelMessage = "已切换到上一张静态壁纸"
+        DesktopTile("自", Color(0xFF0EA5E9), "自定义壁纸", when {
+            !customExists -> "从相册/U盘选择"
+            kind == Prefs.BgKind.CUSTOM && index >= frames.size -> "使用中，点击更换"
+            else -> "已保存，点击更换"
+        }) {
+            launchCustomPicker()
         },
-        DesktopTile("›", Color(0xFF2563EB), "下一张", "静态壁纸") {
-            setGroup(Prefs.BgGroup.DYNAMIC); setIndex(index + 1)
-            panelMessage = "已切换到下一张静态壁纸"
-        },
-        DesktopTile("轮", Color(0xFF059669), "自动轮播", if (autoPlay) "开" else "关") {
-            setAutoPlay(!autoPlay)
-            panelMessage = if (autoPlay) "自动轮播已开（每6秒换一张）" else "自动轮播已关"
-        },
-        DesktopTile("畅", Color(0xFFDB2777), "老电视流畅模式", if (smooth) "开" else "关") {
-            setSmooth(!smooth)
-            panelMessage = if (smooth) "流畅模式已开：停轮播，焦点框加粗" else "流畅模式已关"
-        },
-        DesktopTile("壳", Color(0xFF4F46E5), "播放器壳", "打开") {
-            val ok = PlayerShell.open(context)
-            panelMessage = if (ok) null else "未安装播放器壳，无法打开"
-        },
-        DesktopTile("复", Color(0xFF65A30D), "恢复原桌面", "恢复") {
-            panelMessage = HomeManager.restoreOriginal(context, prefs)
-        },
-        DesktopTile("默", Color(0xFF64748B), "系统默认桌面", "打开设置") {
-            val ok = HomeManager.openHomeSettings(context)
-            panelMessage = if (ok) "已打开系统默认桌面设置" else "打不开系统默认桌面设置"
-        },
-    )
+    ).apply {
+        if (customExists) {
+            add(DesktopTile("删", Color(0xFFDC2626), "删除我的壁纸", "恢复内置壁纸") {
+                try { customWallpaperFile(context).delete() } catch (t: Throwable) { }
+                customExists = false
+                customVersion++
+                if (kind == Prefs.BgKind.CUSTOM) {
+                    setKind(Prefs.BgKind.FRAMES)
+                    setIndex(prefs.wallpaperIndex.coerceIn(0, frames.lastIndex))
+                }
+                panelMessage = "我的壁纸已删除，已恢复内置壁纸"
+            })
+        }
+        addAll(listOf(
+            DesktopTile("‹", Color(0xFF2563EB), "上一张", "静态壁纸") {
+                setKind(Prefs.BgKind.FRAMES)
+                if (index >= frames.size) setIndex(frames.lastIndex) else setIndex(index - 1)
+                panelMessage = "已切换到上一张静态壁纸"
+            },
+            DesktopTile("›", Color(0xFF2563EB), "下一张", "静态壁纸") {
+                setKind(Prefs.BgKind.FRAMES)
+                if (index >= frames.size) setIndex(0) else setIndex(index + 1)
+                panelMessage = "已切换到下一张静态壁纸"
+            },
+            DesktopTile("轮", Color(0xFF059669), "自动轮播", if (autoPlay) "开" else "关") {
+                setAutoPlay(!autoPlay)
+                panelMessage = if (autoPlay) "自动轮播已开（每6秒换一张）" else "自动轮播已关"
+            },
+            DesktopTile("首", Color(0xFF9333EA), "首页图标", if (homeCustomized) "已自定义 · ${resolvedPinCount()}/5" else "默认顺序") {
+                showManageHome = true
+                showPicker = false
+            },
+            DesktopTile("眠", Color(0xFF334155), "闲置屏保", if (saverMinutes == 0) "关" else "${saverMinutes}分钟无操作") {
+                val options = listOf(0, 2, 5, 10)
+                val next = options[(options.indexOf(saverMinutes).coerceAtLeast(0) + 1) % options.size]
+                saverMinutes = next
+                prefs.saverMinutes = next
+                lastInteract = SystemClock.uptimeMillis()
+                panelMessage = if (next == 0) "闲置屏保已关" else "闲置屏保已开：${next}分钟无操作进入，按任意键退出"
+            },
+            DesktopTile("天", Color(0xFFF59E0B), "真实天气", when {
+                !weatherEnabled -> "关（显示示意天气）"
+                weatherBusy -> "更新中…"
+                weatherData != null -> "${weatherData!!.city} ${weatherData!!.temp}° ${wxLabel(weatherData!!.code)}"
+                else -> "已开启，获取中"
+            }) {
+                if (!weatherEnabled) {
+                    ensureWeatherOn()
+                } else {
+                    weatherEnabled = false
+                    prefs.weatherEnabled = false
+                    panelMessage = "真实天气已关，显示示意天气"
+                }
+            },
+            DesktopTile("刷", Color(0xFF0891B2), "刷新天气", if (weatherBusy) "更新中…" else "手动刷新") {
+                if (!weatherEnabled) {
+                    panelMessage = "请先开启真实天气（上一项）"
+                } else if (hasLocationPerm()) {
+                    fetchWeatherNow()
+                } else {
+                    locationPermLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
+                }
+            },
+            DesktopTile("畅", Color(0xFFDB2777), "老电视流畅模式", if (smooth) "开" else "关") {
+                setSmooth(!smooth)
+                panelMessage = if (smooth) "流畅模式已开：停轮播，焦点框加粗" else "流畅模式已关"
+            },
+            DesktopTile("壳", Color(0xFF4F46E5), "播放器壳", "打开") {
+                val ok = PlayerShell.open(context)
+                panelMessage = if (ok) null else "未安装播放器壳，无法打开"
+            },
+            DesktopTile("复", Color(0xFF65A30D), "恢复原桌面", "恢复") {
+                panelMessage = HomeManager.restoreOriginal(context, prefs)
+            },
+            DesktopTile("默", Color(0xFF64748B), "设为默认桌面（开机自启）", if (isDefaultHome) "已是默认桌面" else "点此确认一次") {
+                requestDefaultHome(false)
+            },
+        ))
+    }
 
     val cal = remember(nowMillis) { Calendar.getInstance().apply { timeInMillis = nowMillis } }
     val timeText = remember(nowMillis) {
@@ -340,9 +987,30 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
     val weekDays = listOf("日", "一", "二", "三", "四", "五", "六")
     val dateText = "${cal.get(Calendar.MONTH) + 1}月${cal.get(Calendar.DAY_OF_MONTH)}日 星期${weekDays[cal.get(Calendar.DAY_OF_WEEK) - 1]}"
 
-    Box(modifier = Modifier.fillMaxSize().background(Color(0xFF0B1026))) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF0B1026))
+            .onPreviewKeyEvent { ev ->
+                lastInteract = SystemClock.uptimeMillis()
+                if (saverOn) {
+                    saverOn = false
+                    true
+                } else {
+                    false
+                }
+            }
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        awaitPointerEvent()
+                        lastInteract = SystemClock.uptimeMillis()
+                    }
+                }
+            },
+    ) {
         // ---- Fullscreen static wallpaper stage (16:9 TV). v0.1.2: static only, no video. ----
-        if (group == Prefs.BgGroup.STATIC) {
+        if (kind == Prefs.BgKind.STATIC) {
             val bmp = staticBitmap
             if (bmp != null) {
                 Image(
@@ -353,15 +1021,22 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                 )
             } else {
                 Image(
-                    painter = painterResource(frames[index].resId),
+                    painter = painterResource(frames[framePos].resId),
                     contentDescription = null,
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Crop,
                 )
             }
+        } else if (index >= frames.size && customBitmap != null) {
+            Image(
+                bitmap = customBitmap!!.asImageBitmap(),
+                contentDescription = null,
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Crop,
+            )
         } else {
             Image(
-                painter = painterResource(frames[index].resId),
+                painter = painterResource(frames[framePos].resId),
                 contentDescription = null,
                 modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Crop,
@@ -408,6 +1083,35 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                     Spacer(modifier = Modifier.height(4.dp))
                     TvText(dateText, if (smooth) 27 else 24)
                     Spacer(modifier = Modifier.height(8.dp))
+                    val wd = weatherData
+                    if (weatherEnabled && wd != null) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            WeatherIcon(code = wd.code, modifier = Modifier.size(38.dp))
+                            Spacer(modifier = Modifier.width(10.dp))
+                            TvText(wd.city, if (smooth) 24 else 21, shadowAlpha = 0.85f, shadowBlur = 12f)
+                            Spacer(modifier = Modifier.width(12.dp))
+                            TvText("${wd.temp}°", if (smooth) 38 else 33, bold = true, color = Color(0xFFFFD166), shadowAlpha = 0.85f, shadowBlur = 12f)
+                            Spacer(modifier = Modifier.width(10.dp))
+                            TvText(wxLabel(wd.code), if (smooth) 25 else 22, bold = true, color = Color(0xFFFFE3A3), shadowAlpha = 0.85f, shadowBlur = 12f)
+                            Spacer(modifier = Modifier.width(14.dp))
+                            TvText("最高", if (smooth) 21 else 18, color = Color(0xFFFFC9A3), shadowAlpha = 0.85f, shadowBlur = 12f)
+                            Spacer(modifier = Modifier.width(4.dp))
+                            TvText("${wd.high}°", if (smooth) 24 else 21, bold = true, color = Color(0xFFFFB37C), shadowAlpha = 0.85f, shadowBlur = 12f)
+                            Spacer(modifier = Modifier.width(12.dp))
+                            TvText("最低", if (smooth) 21 else 18, color = Color(0xFFCFE8FF), shadowAlpha = 0.85f, shadowBlur = 12f)
+                            Spacer(modifier = Modifier.width(4.dp))
+                            TvText("${wd.low}°", if (smooth) 24 else 21, bold = true, color = Color(0xFFA5D8FF), shadowAlpha = 0.85f, shadowBlur = 12f)
+                        }
+                        Spacer(modifier = Modifier.height(5.dp))
+                        TvText(
+                            "明日${wxLabel(wd.tomorrowCode)} ${wd.tomorrowLow}-${wd.tomorrowHigh}° · 更新于 " +
+                                SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(wd.updatedAt)),
+                            if (smooth) 22 else 19,
+                            color = Color(0xFFEAF6FF),
+                            shadowAlpha = 0.85f,
+                            shadowBlur = 12f,
+                        )
+                    } else {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         SunIcon(modifier = Modifier.size(36.dp))
                         Spacer(modifier = Modifier.width(10.dp))
@@ -433,6 +1137,7 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                         shadowAlpha = 0.85f,
                         shadowBlur = 12f,
                     )
+                    }
                 }
             }
 
@@ -450,7 +1155,7 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
             ) {
                 if (homeApps.isEmpty()) {
                     TvText(
-                        "正在扫描已安装应用…",
+                        if (apps.isEmpty()) "正在扫描已安装应用…" else "还没有固定到首页的应用（去设置里固定）",
                         20,
                         modifier = Modifier.padding(vertical = 18.dp),
                     )
@@ -463,6 +1168,10 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                             onLaunch = {
                                 val ok = AppScanner.launch(context, app)
                                 message = if (ok) null else "「${app.label}」暂时打不开"
+                            },
+                            onMenu = {
+                                actionApp = app
+                                actionFromHome = true
                             },
                         )
                     }
@@ -486,34 +1195,209 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                 onCategory = { c ->
                     category = c
                     showPicker = false
+                    showManageHome = false
                 },
                 showPicker = showPicker,
+                showManageHome = showManageHome,
                 desktopTiles = desktopTiles,
                 thirdPartyApps = thirdPartyApps,
                 systemApps = systemApps,
                 allApps = apps,
+                manageApps = homeApps,
                 panelMessage = panelMessage,
-                isStaticSelected = group == Prefs.BgGroup.STATIC,
-                selectedFrameIndex = index,
+                isStaticSelected = kind == Prefs.BgKind.STATIC,
+                isCustomSelected = kind == Prefs.BgKind.CUSTOM && index >= frames.size,
+                hasCustom = customExists,
+                customVersion = customVersion,
+                selectedFrameIndex = if (index < frames.size) index else -1,
                 tabRequesters = tabRequesters,
                 firstTileRequester = firstTileFr,
                 pickerFirstRequester = pickerFirstFr,
+                manageFirstRequester = manageFirstFr,
                 onPickFrame = { i ->
-                    setGroup(Prefs.BgGroup.DYNAMIC)
+                    setKind(Prefs.BgKind.FRAMES)
                     setIndex(i)
                     showPicker = false
                     panelMessage = "已切换壁纸：%02d %s（原生 2340×1080 横版静态帧）".format(i + 1, frames[i].name)
                 },
                 onPickStatic = {
-                    setGroup(Prefs.BgGroup.STATIC)
+                    setKind(Prefs.BgKind.STATIC)
                     showPicker = false
                     panelMessage = "已切换为内置静态壁纸（横版尺寸放大图，细节来自原图，不是原生8K）"
+                },
+                onPickCustom = {
+                    kind = Prefs.BgKind.CUSTOM
+                    prefs.bgKind = Prefs.BgKind.CUSTOM
+                    index = frames.size
+                    showPicker = false
+                    panelMessage = "已切换为我的壁纸"
                 },
                 onLaunchApp = { app ->
                     val ok = AppScanner.launch(context, app)
                     if (!ok) panelMessage = "「${app.label}」暂时打不开"
                 },
+                onAppMenu = { app ->
+                    actionApp = app
+                    actionFromHome = false
+                },
             )
+        }
+
+        // ---- App action panel (Menu key on a focused app; home or settings grids) ----
+        if (actionApp != null) {
+            val app = actionApp!!
+            val keysNow = effectiveHomeKeys()
+            val posNow = keysNow.indexOf(appKeyOf(app))
+            AppActionPanel(
+                app = app,
+                pinned = posNow >= 0,
+                canUp = posNow > 0,
+                canDown = posNow >= 0 && posNow < keysNow.lastIndex,
+                smooth = smooth,
+                onDismiss = { actionApp = null },
+                onOpen = {
+                    val fromHome = actionFromHome
+                    actionApp = null
+                    val ok = AppScanner.launch(context, app)
+                    val m = if (ok) null else "「${app.label}」暂时打不开"
+                    if (fromHome) message = m else if (m != null) panelMessage = m
+                },
+                onTogglePin = {
+                    val fromHome = actionFromHome
+                    val m = pinToggle(app)
+                    actionApp = null
+                    if (fromHome) message = m else panelMessage = m
+                },
+                onMoveUp = {
+                    val fromHome = actionFromHome
+                    val m = moveHomeApp(app, -1)
+                    actionApp = null
+                    if (fromHome) message = m else panelMessage = m
+                },
+                onMoveDown = {
+                    val fromHome = actionFromHome
+                    val m = moveHomeApp(app, 1)
+                    actionApp = null
+                    if (fromHome) message = m else panelMessage = m
+                },
+                onInfo = {
+                    val fromHome = actionFromHome
+                    actionApp = null
+                    val ok = try {
+                        context.startActivity(
+                            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${app.packageName}"))
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                        true
+                    } catch (t: Throwable) {
+                        false
+                    }
+                    val m = if (ok) null else "打不开应用信息页"
+                    if (fromHome) message = m else if (m != null) panelMessage = m
+                },
+                onUninstall = {
+                    val fromHome = actionFromHome
+                    actionApp = null
+                    val m: String? = if (app.isSystem) {
+                        "系统应用无法卸载"
+                    } else {
+                        val ok = try {
+                            context.startActivity(
+                                Intent(Intent.ACTION_DELETE, Uri.parse("package:${app.packageName}"))
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            )
+                            true
+                        } catch (t: Throwable) {
+                            false
+                        }
+                        if (ok) null else "打不开系统卸载确认"
+                    }
+                    if (fromHome) message = m else if (m != null) panelMessage = m
+                },
+            )
+        }
+
+        // ---- Idle screensaver: dimmed wallpaper, big clock, static; any key/tap exits ----
+        if (saverOn) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.55f))
+                    .clickable {
+                        saverOn = false
+                        lastInteract = SystemClock.uptimeMillis()
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    TvText(timeText, if (smooth) 112 else 96, bold = true)
+                    Spacer(modifier = Modifier.height(10.dp))
+                    TvText(dateText, if (smooth) 32 else 28)
+                }
+            }
+        }
+
+        // ---- First-run default-HOME prompt: one big button, one OK press to the
+        // system confirmation. Shown once ever; deferring is quiet and final. ----
+        if (showHomePrompt && !showSettings) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.55f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .width(660.dp)
+                        .clip(RoundedCornerShape(28.dp))
+                        .background(PanelGray)
+                        .border(2.dp, PurpleFocus.copy(alpha = 0.6f), RoundedCornerShape(28.dp))
+                        .padding(horizontal = 40.dp, vertical = 34.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    TvText("设为默认桌面？", 42, bold = true, align = TextAlign.Center)
+                    Spacer(modifier = Modifier.height(16.dp))
+                    TvText(
+                        "确认一次，以后开机、按主页键就直接进这个桌面，不用每次选。原来的系统桌面不会被删除，随时能在设置里恢复。",
+                        24,
+                        align = TextAlign.Center,
+                    )
+                    Spacer(modifier = Modifier.height(30.dp))
+                    Box(
+                        modifier = Modifier
+                            .width(440.dp)
+                            .height(88.dp)
+                            .focusRequester(homePromptConfirmFr)
+                            .onFocusChanged { promptFocused = it.isFocused }
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(if (promptFocused) Color(0xFF7C3AED) else Color(0xFF5B21B6))
+                            .border(
+                                if (promptFocused) (if (smooth) 6.dp else 4.dp) else 1.dp,
+                                if (promptFocused) PurpleFocus else Color.White.copy(alpha = 0.35f),
+                                RoundedCornerShape(20.dp),
+                            )
+                            .clickable { requestDefaultHome(true) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        TvText("确认设为默认桌面", 29, bold = true)
+                    }
+                    Spacer(modifier = Modifier.height(16.dp))
+                    Box(
+                        modifier = Modifier
+                            .width(440.dp)
+                            .height(66.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(PanelGrayTile)
+                            .clickable {
+                                prefs.homePromptShown = true
+                                showHomePrompt = false
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        TvText("以后再说", 22)
+                    }
+                }
+            }
         }
     }
 }
@@ -564,6 +1448,7 @@ private fun HomeAppIcon(
     smooth: Boolean,
     firstRequester: FocusRequester?,
     onLaunch: () -> Unit,
+    onMenu: (() -> Unit)? = null,
 ) {
     var focused by remember { mutableStateOf(false) }
     val shape = RoundedCornerShape(22.dp)
@@ -575,6 +1460,12 @@ private fun HomeAppIcon(
             .then(if (firstRequester != null) Modifier.focusRequester(firstRequester) else Modifier)
             .onFocusChanged { focused = it.isFocused }
             .graphicsLayer { translationY = if (focused) -liftPx else 0f }
+            .onPreviewKeyEvent { ev ->
+                if (onMenu != null && ev.key == Key.Menu && ev.type == KeyEventType.KeyDown) {
+                    onMenu.invoke()
+                    true
+                } else false
+            }
             .clickable { onLaunch() },
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
@@ -658,30 +1549,315 @@ private fun HomeSettingsIcon(
     }
 }
 
+
+@Composable
+private fun WeatherIcon(code: Int, modifier: Modifier = Modifier) {
+    val kind = wxKind(code)
+    Canvas(modifier = modifier) {
+        val c = center
+        val r = size.minDimension / 2f
+        val cloud = Color(0xFFE8F4FF)
+        fun cloudShape(cx: Float, cy: Float, rad: Float) {
+            drawCircle(cloud, rad * 0.85f, Offset(cx - rad * 0.62f, cy + rad * 0.08f))
+            drawCircle(cloud, rad * 1.18f, Offset(cx, cy - rad * 0.38f))
+            drawCircle(cloud, rad * 0.78f, Offset(cx + rad * 0.68f, cy + rad * 0.10f))
+            drawRoundRect(
+                color = cloud,
+                topLeft = Offset(cx - rad * 1.28f, cy - rad * 0.10f),
+                size = Size(rad * 2.62f, rad * 0.78f),
+                cornerRadius = CornerRadius(rad * 0.36f, rad * 0.36f),
+            )
+        }
+        when (kind) {
+            WxKind.SUN -> {
+                val ray = Color(0xFFFFC94D)
+                for (i in 0 until 8) {
+                    withTransform({ rotate(degrees = i * 45f, pivot = c) }) {
+                        drawRoundRect(
+                            color = ray,
+                            topLeft = Offset(c.x - r * 0.09f, c.y - r * 1.02f),
+                            size = Size(r * 0.18f, r * 0.40f),
+                            cornerRadius = CornerRadius(r * 0.09f, r * 0.09f),
+                        )
+                    }
+                }
+                drawCircle(color = Color(0xFFFFD166), radius = r * 0.54f, center = c)
+                drawCircle(color = Color(0xFFFFE08A), radius = r * 0.36f, center = c)
+            }
+            WxKind.CLOUD_SUN -> {
+                drawCircle(color = Color(0xFFFFD166), radius = r * 0.30f, center = Offset(c.x + r * 0.42f, c.y - r * 0.48f))
+                cloudShape(c.x - r * 0.12f, c.y + r * 0.28f, r * 0.44f)
+            }
+            WxKind.CLOUD -> cloudShape(c.x, c.y - r * 0.08f, r * 0.52f)
+            WxKind.FOG -> {
+                cloudShape(c.x, c.y - r * 0.38f, r * 0.44f)
+                val line = Color(0xFFBFDBFE)
+                for (i in 0 until 3) {
+                    drawRoundRect(
+                        color = line,
+                        topLeft = Offset(c.x - r * (0.55f + 0.12f * i), c.y + r * (0.22f + 0.30f * i)),
+                        size = Size(r * (1.1f + 0.24f * i), r * 0.12f),
+                        cornerRadius = CornerRadius(r * 0.06f, r * 0.06f),
+                    )
+                }
+            }
+            WxKind.RAIN -> {
+                cloudShape(c.x, c.y - r * 0.30f, r * 0.46f)
+                val drop = Color(0xFF7DD3FC)
+                for (dx in listOf(-0.42f, 0f, 0.42f)) {
+                    withTransform({ rotate(degrees = 18f, pivot = Offset(c.x + dx * r * 1.5f, c.y + r * 0.45f)) }) {
+                        drawRoundRect(
+                            color = drop,
+                            topLeft = Offset(c.x + dx * r * 1.5f - r * 0.05f, c.y + r * 0.30f),
+                            size = Size(r * 0.10f, r * 0.36f),
+                            cornerRadius = CornerRadius(r * 0.05f, r * 0.05f),
+                        )
+                    }
+                }
+            }
+            WxKind.SNOW -> {
+                cloudShape(c.x, c.y - r * 0.30f, r * 0.46f)
+                val flake = Color(0xFFFFFFFF)
+                for ((dx, dy) in listOf(-0.45f to 0.45f, 0f to 0.62f, 0.45f to 0.45f, -0.22f to 0.80f, 0.24f to 0.82f)) {
+                    drawCircle(color = flake, radius = r * 0.09f, center = Offset(c.x + dx * r * 1.5f, c.y + dy * r))
+                }
+            }
+            WxKind.THUNDER -> {
+                cloudShape(c.x, c.y - r * 0.34f, r * 0.46f)
+                val bolt = Path().apply {
+                    moveTo(c.x + r * 0.12f, c.y + r * 0.08f)
+                    lineTo(c.x - r * 0.28f, c.y + r * 0.62f)
+                    lineTo(c.x + r * 0.02f, c.y + r * 0.62f)
+                    lineTo(c.x - r * 0.18f, c.y + r * 1.02f)
+                    lineTo(c.x + r * 0.38f, c.y + r * 0.42f)
+                    lineTo(c.x + r * 0.10f, c.y + r * 0.42f)
+                    close()
+                }
+                drawPath(bolt, color = Color(0xFFFFD166))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ActionPanelRow(label: String, smooth: Boolean, requester: FocusRequester?, onClick: () -> Unit) {
+    var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(16.dp)
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(62.dp)
+            .then(if (requester != null) Modifier.focusRequester(requester) else Modifier)
+            .onFocusChanged { focused = it.isFocused }
+            .clip(shape)
+            .background(if (focused) PanelGrayTileFocused else PanelGrayTile)
+            .border(
+                if (focused) (if (smooth) 5.dp else 3.dp) else 1.dp,
+                if (focused) PurpleFocus else Color.White.copy(alpha = 0.14f),
+                shape,
+            )
+            .clickable { onClick() }
+            .padding(horizontal = 18.dp),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        TvText(label, 23, bold = focused)
+    }
+}
+
+@Composable
+private fun AppActionPanel(
+    app: TvApp,
+    pinned: Boolean,
+    canUp: Boolean,
+    canDown: Boolean,
+    smooth: Boolean,
+    onDismiss: () -> Unit,
+    onOpen: () -> Unit,
+    onTogglePin: () -> Unit,
+    onMoveUp: () -> Unit,
+    onMoveDown: () -> Unit,
+    onInfo: () -> Unit,
+    onUninstall: () -> Unit,
+) {
+    val firstFr = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        delay(120)
+        runCatching { firstFr.requestFocus() }
+    }
+    val items = buildList<Pair<String, () -> Unit>> {
+        add("打开" to onOpen)
+        add((if (pinned) "从首页移除" else "固定到首页") to onTogglePin)
+        if (pinned && canUp) add("上移" to onMoveUp)
+        if (pinned && canDown) add("下移" to onMoveDown)
+        add("应用信息" to onInfo)
+        add("卸载" to onUninstall)
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.5f))
+            .clickable { onDismiss() },
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            modifier = Modifier
+                .width(560.dp)
+                .clip(RoundedCornerShape(24.dp))
+                .background(PanelGray)
+                .border(1.5.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(24.dp))
+                .padding(22.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(64.dp)
+                        .clip(RoundedCornerShape(16.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    val bmp = app.icon
+                    if (bmp != null) {
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = app.label,
+                            modifier = Modifier.fillMaxSize(),
+                            contentScale = ContentScale.Crop,
+                        )
+                    } else {
+                        TvText(app.label.take(1), 30, bold = true)
+                    }
+                }
+                Spacer(modifier = Modifier.width(14.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    TvText(app.label, 26, bold = true, maxLines = 1)
+                    TvText(app.packageName, 16, alpha = 0.7f, maxLines = 1)
+                }
+            }
+            Spacer(modifier = Modifier.height(14.dp))
+            items.forEachIndexed { i, (label, action) ->
+                ActionPanelRow(
+                    label = label,
+                    smooth = smooth,
+                    requester = if (i == 0) firstFr else null,
+                    onClick = action,
+                )
+                if (i < items.lastIndex) Spacer(modifier = Modifier.height(10.dp))
+            }
+            Spacer(modifier = Modifier.height(12.dp))
+            TvText("方向键移动 · 确定选择 · 返回关闭（清缓存请在应用信息页操作）", 16, alpha = 0.7f)
+        }
+    }
+}
+
+@Composable
+private fun ManageHomeRow(
+    app: TvApp,
+    position: Int,
+    smooth: Boolean,
+    firstRequester: FocusRequester?,
+    onClick: () -> Unit,
+    onMenu: () -> Unit,
+) {
+    var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(18.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(78.dp)
+            .then(if (firstRequester != null) Modifier.focusRequester(firstRequester) else Modifier)
+            .onFocusChanged { focused = it.isFocused }
+            .onPreviewKeyEvent { ev ->
+                if (ev.key == Key.Menu && ev.type == KeyEventType.KeyDown) {
+                    onMenu()
+                    true
+                } else false
+            }
+            .clip(shape)
+            .background(if (focused) PanelGrayTileFocused else PanelGrayTile)
+            .border(
+                if (focused) (if (smooth) 5.dp else 3.dp) else 1.dp,
+                if (focused) PurpleFocus else Color.White.copy(alpha = 0.14f),
+                shape,
+            )
+            .clickable { onClick() }
+            .padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        TvText("$position", 22, bold = true, color = Color(0xFFC4B5FD))
+        Spacer(modifier = Modifier.width(14.dp))
+        Box(
+            modifier = Modifier
+                .size(52.dp)
+                .clip(RoundedCornerShape(14.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            val bmp = app.icon
+            if (bmp != null) {
+                Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = app.label,
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop,
+                )
+            } else {
+                TvText(app.label.take(1), 24, bold = true)
+            }
+        }
+        Spacer(modifier = Modifier.width(14.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            TvText(app.label, 23, bold = focused, maxLines = 1)
+            TvText(app.packageName, 15, alpha = 0.7f, maxLines = 1)
+        }
+        TvText("菜单键···", 17, alpha = 0.8f)
+    }
+}
+
 @Composable
 private fun SettingsPopup(
     smooth: Boolean,
     category: SettingsCategory,
     onCategory: (SettingsCategory) -> Unit,
     showPicker: Boolean,
+    showManageHome: Boolean,
     desktopTiles: List<DesktopTile>,
     thirdPartyApps: List<TvApp>,
     systemApps: List<TvApp>,
     allApps: List<TvApp>,
+    manageApps: List<TvApp>,
     panelMessage: String?,
     isStaticSelected: Boolean,
+    isCustomSelected: Boolean,
+    hasCustom: Boolean,
+    customVersion: Int,
     selectedFrameIndex: Int,
     tabRequesters: List<FocusRequester>,
     firstTileRequester: FocusRequester,
     pickerFirstRequester: FocusRequester,
+    manageFirstRequester: FocusRequester,
     onPickFrame: (Int) -> Unit,
     onPickStatic: () -> Unit,
+    onPickCustom: () -> Unit,
     onLaunchApp: (TvApp) -> Unit,
+    onAppMenu: (TvApp) -> Unit,
 ) {
     val context = LocalContext.current
     val staticThumb by produceState<Bitmap?>(null) {
         value = withContext(Dispatchers.IO) {
             decodeSampledBitmap(context, R.drawable.static_bg, 720)
+        }
+    }
+    val customThumb by produceState<Bitmap?>(null, customVersion, hasCustom) {
+        value = if (hasCustom) {
+            withContext(Dispatchers.IO) {
+                decodeSampledBitmapFromFile(customWallpaperFile(context).absolutePath, 480)
+            }
+        } else {
+            null
+        }
+    }
+    LaunchedEffect(showManageHome) {
+        if (showManageHome) {
+            delay(140)
+            runCatching { manageFirstRequester.requestFocus() }
         }
     }
 
@@ -706,7 +1882,7 @@ private fun SettingsPopup(
                         TvText(panelMessage, 20, bold = true, color = Color(0xFFDDD6FE), maxLines = 1)
                     }
                 }
-                TvText("上方标签左右切换分类 · 下方进图标 · 返回关闭", 17, alpha = 0.75f)
+                TvText("上方切换分类 · 菜单键打开应用动作 · 返回关闭", 17, alpha = 0.75f)
             }
             Spacer(modifier = Modifier.height(14.dp))
 
@@ -715,7 +1891,7 @@ private fun SettingsPopup(
                 SettingsCategory.entries.forEachIndexed { i, cat ->
                     SettingsTab(
                         label = cat.label,
-                        selected = category == cat && !showPicker,
+                        selected = category == cat && !showPicker && !showManageHome,
                         requester = tabRequesters.getOrNull(i),
                         smooth = smooth,
                         onClick = { onCategory(cat) },
@@ -727,7 +1903,7 @@ private fun SettingsPopup(
             if (showPicker) {
                 TvText("选择壁纸（点一张切换，返回回到桌面设置）", 24, bold = true)
                 TvText(
-                    "壁纸为原生 2340×1080 横版静态帧（共 11 张，本版起只有静态壁纸、无视频文件）；内置静态为横版尺寸放大图（不是原生8K）。",
+                    "壁纸为原生 2340×1080 横版静态帧（共 11 张，本版起只有静态壁纸、无视频文件）；内置静态为横版尺寸放大图（不是原生8K）；我的壁纸为自定义图片（中心裁剪 16:9）。",
                     17, alpha = 0.85f,
                 )
                 Spacer(modifier = Modifier.height(12.dp))
@@ -737,7 +1913,7 @@ private fun SettingsPopup(
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    items(12) { idx ->
+                    items(if (hasCustom) 13 else 12) { idx ->
                         if (idx < frames.size) {
                             WallpaperThumb(
                                 title = "%02d %s".format(idx + 1, frames[idx].name),
@@ -753,7 +1929,7 @@ private fun SettingsPopup(
                                     contentScale = ContentScale.Crop,
                                 )
                             }
-                        } else {
+                        } else if (idx == frames.size) {
                             WallpaperThumb(
                                 title = "内置静态横版",
                                 subtitle = "尺寸放大 · 非原生8K",
@@ -778,13 +1954,61 @@ private fun SettingsPopup(
                                     }
                                 }
                             }
+                        } else {
+                            WallpaperThumb(
+                                title = "我的壁纸",
+                                subtitle = "自定义 · 中心裁剪16:9",
+                                isSelected = isCustomSelected,
+                                firstRequester = null,
+                                onClick = onPickCustom,
+                            ) {
+                                val bmp = customThumb
+                                if (bmp != null) {
+                                    Image(
+                                        bitmap = bmp.asImageBitmap(),
+                                        contentDescription = "我的壁纸",
+                                        modifier = Modifier.fillMaxSize(),
+                                        contentScale = ContentScale.Crop,
+                                    )
+                                } else {
+                                    Box(
+                                        modifier = Modifier.fillMaxSize().background(Color(0xFF475569)),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        TvText("我的壁纸", 18, bold = true)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (showManageHome) {
+                TvText("首页图标管理（最多 5 个）", 24, bold = true)
+                TvText(
+                    "聚焦一个图标按菜单键：上移 / 下移 / 移除 / 打开。确定键直接打开应用。返回回到桌面设置。",
+                    17, alpha = 0.85f,
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                if (manageApps.isEmpty()) {
+                    TvText("首页还没有应用，去「第三方应用 / 系统应用 / 全部应用」里聚焦按菜单键固定到首页。", 21)
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        manageApps.forEachIndexed { i, app ->
+                            ManageHomeRow(
+                                app = app,
+                                position = i + 1,
+                                smooth = smooth,
+                                firstRequester = if (i == 0) manageFirstRequester else null,
+                                onClick = { onLaunchApp(app) },
+                                onMenu = { onAppMenu(app) },
+                            )
                         }
                     }
                 }
             } else {
                 if (category == SettingsCategory.DESKTOP) {
                     TvText(
-                        "壁纸为原生 2340×1080 静态帧；内置静态继续标尺寸放大、非原生8K。本版只有静态壁纸，无视频文件。",
+                        "壁纸为原生 2340×1080 静态帧 + 自定义壁纸；内置静态继续标尺寸放大、非原生8K。本版只有静态壁纸，无视频文件。",
                         17, alpha = 0.85f,
                     )
                     Spacer(modifier = Modifier.height(10.dp))
@@ -812,6 +2036,8 @@ private fun SettingsPopup(
                     if (list.isEmpty()) {
                         TvText("这个分类里没有可启动的应用", 22)
                     } else {
+                        TvText("聚焦应用按菜单键：打开 / 固定到首页 / 应用信息 / 卸载（清缓存请在应用信息页里操作）", 17, alpha = 0.85f)
+                        Spacer(modifier = Modifier.height(10.dp))
                         LazyVerticalGrid(
                             columns = GridCells.Fixed(5),
                             modifier = Modifier.fillMaxSize(),
@@ -819,7 +2045,7 @@ private fun SettingsPopup(
                             verticalArrangement = Arrangement.spacedBy(14.dp),
                         ) {
                             itemsIndexed(list, key = { _, app -> app.packageName + "/" + app.className }) { _, app ->
-                                AppGridTile(app = app, smooth = smooth, onClick = { onLaunchApp(app) })
+                                AppGridTile(app = app, smooth = smooth, onClick = { onLaunchApp(app) }, onMenu = { onAppMenu(app) })
                             }
                         }
                     }
@@ -903,7 +2129,7 @@ private fun DesktopSettingTile(
 }
 
 @Composable
-private fun AppGridTile(app: TvApp, smooth: Boolean, onClick: () -> Unit) {
+private fun AppGridTile(app: TvApp, smooth: Boolean, onClick: () -> Unit, onMenu: (() -> Unit)? = null) {
     var focused by remember { mutableStateOf(false) }
     val shape = RoundedCornerShape(18.dp)
     Column(
@@ -911,6 +2137,12 @@ private fun AppGridTile(app: TvApp, smooth: Boolean, onClick: () -> Unit) {
             .fillMaxWidth()
             .padding(vertical = 4.dp)
             .onFocusChanged { focused = it.isFocused }
+            .onPreviewKeyEvent { ev ->
+                if (onMenu != null && ev.key == Key.Menu && ev.type == KeyEventType.KeyDown) {
+                    onMenu.invoke()
+                    true
+                } else false
+            }
             .clickable { onClick() },
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {

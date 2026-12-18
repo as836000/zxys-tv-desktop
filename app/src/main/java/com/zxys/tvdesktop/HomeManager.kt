@@ -3,7 +3,10 @@ package com.zxys.tvdesktop
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.app.role.RoleManager
 import android.content.pm.PackageManager
+import android.os.Build
+import androidx.annotation.RequiresApi
 import android.provider.Settings
 
 /**
@@ -22,6 +25,36 @@ object HomeManager {
         val ai = resolved?.activityInfo ?: return null
         if (isResolver(ai.packageName, ai.name)) return null
         return ComponentName(ai.packageName, ai.name)
+    }
+
+
+    /** True when this app is currently the default HOME handler (any API level). */
+    fun isDefaultHome(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && isHomeRoleHeld(context)) return true
+        val current = currentHomeComponent(context) ?: return false
+        return current.packageName == context.packageName
+    }
+
+    @RequiresApi(Build.VERSION_CODES.Q)
+    fun isHomeRoleHeld(context: Context): Boolean {
+        return try {
+            val rm = context.getSystemService(RoleManager::class.java) ?: return false
+            rm.isRoleAvailable(RoleManager.ROLE_HOME) && rm.isRoleHeld(RoleManager.ROLE_HOME)
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    /** System role-request intent for ROLE_HOME (API 29+), or null when unavailable. */
+    @RequiresApi(Build.VERSION_CODES.Q)
+    fun createHomeRoleIntent(context: Context): Intent? {
+        return try {
+            val rm = context.getSystemService(RoleManager::class.java) ?: return null
+            if (!rm.isRoleAvailable(RoleManager.ROLE_HOME)) return null
+            rm.createRequestRoleIntent(RoleManager.ROLE_HOME)
+        } catch (t: Throwable) {
+            null
+        }
     }
 
     fun recordOriginalIfNeeded(context: Context, prefs: Prefs) {
