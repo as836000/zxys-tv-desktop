@@ -486,7 +486,7 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                     setMode(Prefs.BgMode.FRAMES)
                     setIndex(i)
                     showPicker = false
-                    panelMessage = "已切换壁纸：%02d %s（854×394源图放大到1080高并锐化增强，不是原生高清源文件）".format(i + 1, frames[i].name)
+                    panelMessage = "已切换壁纸：%02d %s（原生 2340×1080 横版源）".format(i + 1, frames[i].name)
                 },
                 onPickStatic = {
                     setGroup(Prefs.BgGroup.STATIC)
@@ -690,7 +690,7 @@ private fun SettingsPopup(
             if (showPicker) {
                 TvText("选择壁纸（点一张切换，返回回到桌面设置）", 24, bold = true)
                 TvText(
-                    "动态壁纸由 854×394 源图放大到 1080 高并锐化增强，不是原生高清源文件；内置静态为横版尺寸放大图（不是原生8K）。",
+                    "动态壁纸为原生 2340×1080 横版源文件（11 帧同场景）；内置静态为横版尺寸放大图（不是原生8K）。",
                     17, alpha = 0.85f,
                 )
                 Spacer(modifier = Modifier.height(12.dp))
@@ -704,7 +704,7 @@ private fun SettingsPopup(
                         if (idx < frames.size) {
                             WallpaperThumb(
                                 title = "%02d %s".format(idx + 1, frames[idx].name),
-                                subtitle = "1080高放大增强版",
+                                subtitle = "原生2340×1080",
                                 isSelected = !isStaticSelected && selectedFrameIndex == idx,
                                 firstRequester = if (idx == 0) pickerFirstRequester else null,
                                 onClick = { onPickFrame(idx) },
@@ -747,7 +747,7 @@ private fun SettingsPopup(
             } else {
                 if (category == SettingsCategory.DESKTOP) {
                     TvText(
-                        "动态壁纸由 854×394 源图放大到 1080 高并锐化增强，不是原生高清源文件；内置静态继续标尺寸放大、非原生8K。",
+                        "动态壁纸为原生 2340×1080 源；内置静态继续标尺寸放大、非原生8K。",
                         17, alpha = 0.85f,
                     )
                     Spacer(modifier = Modifier.height(10.dp))
