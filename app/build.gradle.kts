@@ -12,14 +12,14 @@ android {
         applicationId = "com.zxys.tvdesktop"
         minSdk = 21
         targetSdk = 34
-        versionCode = 3
-        versionName = "0.1.2"
+        versionCode = 4
+        versionName = "0.1.3"
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
-            // v0.1.2: debug-signed sideload APK. A formal release keystore is still needed later.
+            // Debug-signed sideload APK (same debug key since v0.1.0, overlay-installable). A formal release keystore is still needed later.
             signingConfig = signingConfigs.getByName("debug")
         }
     }

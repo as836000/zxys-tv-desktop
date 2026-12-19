@@ -3,13 +3,13 @@ package com.zxys.tvdesktop
 import android.content.Context
 import android.content.SharedPreferences
 
-/** Persisted desktop settings. v0.1.2: static wallpapers only, carousel off by default. */
+/** Persisted desktop settings. v0.1.3: static wallpapers plus two built-in dynamic video wallpapers; default stays the first static frame. */
 class Prefs(context: Context) {
     private val sp: SharedPreferences =
         context.applicationContext.getSharedPreferences("tv_desktop", Context.MODE_PRIVATE)
 
     enum class BgGroup { DYNAMIC, STATIC }
-    enum class BgKind { FRAMES, STATIC, CUSTOM }
+    enum class BgKind { FRAMES, STATIC, CUSTOM, VIDEO, CUSTOM_VIDEO }
 
     var bgGroup: BgGroup
         get() = if (sp.getString(KEY_GROUP, BgGroup.DYNAMIC.name) == BgGroup.STATIC.name) BgGroup.STATIC else BgGroup.DYNAMIC
@@ -42,6 +42,25 @@ class Prefs(context: Context) {
     var wallpaperIndex: Int
         get() = sp.getInt(KEY_INDEX, 0)
         set(v) { sp.edit().putInt(KEY_INDEX, v).apply() }
+
+    /** User-picked local video wallpaper (SAF uri string, persisted permission). Null = none picked yet. */
+    var customVideoUri: String?
+        get() = sp.getString(KEY_CUSTOM_VIDEO_URI, null)
+        set(v) {
+            val e = sp.edit()
+            if (v.isNullOrBlank()) e.remove(KEY_CUSTOM_VIDEO_URI) else e.putString(KEY_CUSTOM_VIDEO_URI, v)
+            e.apply()
+        }
+
+    /** Display name of the user-picked video, for labels; may be blank if unknown. */
+    var customVideoName: String
+        get() = sp.getString(KEY_CUSTOM_VIDEO_NAME, "") ?: ""
+        set(v) { sp.edit().putString(KEY_CUSTOM_VIDEO_NAME, v).apply() }
+
+    /** Which built-in dynamic video wallpaper is selected (0 = fireplace, 1 = sled). */
+    var videoIndex: Int
+        get() = sp.getInt(KEY_VIDEO_INDEX, 0).coerceIn(0, 1)
+        set(v) { sp.edit().putInt(KEY_VIDEO_INDEX, v.coerceIn(0, 1)).apply() }
 
     /** Home-icon customization: pinned keys "package/class", comma-joined, order matters. */
     var homeCustomized: Boolean
@@ -94,6 +113,9 @@ class Prefs(context: Context) {
         private const val KEY_AUTOPLAY_STATIC = "auto_play_static"
         private const val KEY_SMOOTH = "smooth_mode"
         private const val KEY_INDEX = "wallpaper_index"
+        private const val KEY_VIDEO_INDEX = "video_index"
+        private const val KEY_CUSTOM_VIDEO_URI = "custom_video_uri"
+        private const val KEY_CUSTOM_VIDEO_NAME = "custom_video_name"
         private const val KEY_HOME_CUSTOMIZED = "home_customized"
         private const val KEY_HOME_PINS = "home_pins"
         private const val KEY_SAVER_MINUTES = "saver_minutes"

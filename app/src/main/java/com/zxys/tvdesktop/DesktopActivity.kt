@@ -15,8 +15,11 @@ import android.provider.Settings
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
+import android.provider.OpenableColumns
 import android.os.Bundle
 import android.view.WindowManager
+import android.widget.VideoView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -45,6 +48,8 @@ import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -81,6 +86,7 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -124,6 +130,16 @@ private val frames = listOf(
     Frame("棕榈树广告牌小镇", R.drawable.f09),
     Frame("粉色云峡谷", R.drawable.f10),
     Frame("鲸骨飞船天空", R.drawable.f11),
+)
+
+private data class DynVideo(val name: String, val resId: Int, val posterResId: Int)
+
+// Built-in dynamic wallpapers (v0.1.3): original generated 10s seamless loops,
+// 1280x720 H.264 Main, silent. Poster is the still used by thumbnails,
+// by smooth mode (dynamic off) and as fallback if video playback fails.
+private val dynVideos = listOf(
+    DynVideo("壁炉边睡着的小猫小狗", R.raw.dyn_fireplace, R.drawable.dyn_fireplace_poster),
+    DynVideo("雪地小雪橇", R.raw.dyn_sled, R.drawable.dyn_sled_poster),
 )
 
 private val PurpleFocus = Color(0xFFA78BFA)
@@ -464,7 +480,7 @@ private suspend fun fetchRealWeather(context: Context): WeatherData = withContex
         connectTimeout = 10000
         readTimeout = 15000
         requestMethod = "GET"
-        setRequestProperty("User-Agent", "zxys-tv-desktop/0.1.2")
+        setRequestProperty("User-Agent", "zxys-tv-desktop/0.1.3")
     }
     val text = conn.inputStream.bufferedReader().use { it.readText() }
     if (conn.responseCode != 200) throw IllegalStateException("天气服务返回 ${conn.responseCode}")
@@ -501,6 +517,11 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
     var autoPlay by remember { mutableStateOf(prefs.autoPlay) }
     var smooth by remember { mutableStateOf(prefs.smoothMode) }
     var customExists by remember { mutableStateOf(customWallpaperFile(context).exists()) }
+    var videoIndex by remember { mutableIntStateOf(prefs.videoIndex) }
+    var videoView by remember { mutableStateOf<VideoView?>(null) }
+    var videoFailed by remember { mutableStateOf(false) }
+    var customVideoUriStr by remember { mutableStateOf(prefs.customVideoUri) }
+    var customVideoDisplayName by remember { mutableStateOf(prefs.customVideoName) }
     var customVersion by remember { mutableIntStateOf(0) }
     var index by remember {
         mutableIntStateOf(
@@ -603,6 +624,73 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
         }
     }
 
+    val customVideoPickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val uri = result.data?.data
+        if (result.resultCode == android.app.Activity.RESULT_OK && uri != null) {
+            scope.launch {
+                panelMessage = "正在处理视频…"
+                val persisted = runCatching {
+                    context.contentResolver.takePersistableUriPermission(
+                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                }.isSuccess
+                var dispName = ""
+                runCatching {
+                    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) dispName = c.getString(0) ?: ""
+                    }
+                }
+                if (dispName.isBlank()) dispName = "自定义视频"
+                val playable = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val r = MediaMetadataRetriever()
+                        r.setDataSource(context, uri)
+                        val d = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                        r.release()
+                        !d.isNullOrBlank() && (d.toLongOrNull() ?: 0L) > 0L
+                    }.getOrDefault(false)
+                }
+                if (playable) {
+                    customVideoUriStr = uri.toString()
+                    customVideoDisplayName = dispName
+                    prefs.customVideoUri = uri.toString()
+                    prefs.customVideoName = dispName
+                    kind = Prefs.BgKind.CUSTOM_VIDEO
+                    prefs.bgKind = Prefs.BgKind.CUSTOM_VIDEO
+                    videoFailed = false
+                    panelMessage = "自定义动态壁纸已设置：$dispName（循环播放）" +
+                        if (!persisted) "；没有长期读取权限，重启后可能要重新选一次" else "" +
+                        if (smooth) "；流畅模式开着，现在先显示默认画面" else ""
+                } else {
+                    panelMessage = "这个视频打不开（格式不支持或文件损坏），已保持当前壁纸不变"
+                }
+            }
+        } else {
+            panelMessage = "未选择视频，壁纸未变化"
+        }
+    }
+
+    fun launchCustomVideoPicker() {
+        val primary = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            type = "video/*"
+            addCategory(Intent.CATEGORY_OPENABLE)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+        }
+        try {
+            customVideoPickerLauncher.launch(primary)
+        } catch (t: Throwable) {
+            try {
+                val fb = Intent(Intent.ACTION_GET_CONTENT).apply {
+                    type = "video/*"
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                }
+                customVideoPickerLauncher.launch(fb)
+            } catch (t2: Throwable) {
+                panelMessage = "打不开文件选择器，无法设置自定义动态壁纸"
+            }
+        }
+    }
+
     fun launchCustomPicker() {
         val primary = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             type = "image/*"
@@ -682,11 +770,12 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
         }
     }
 
-    // v0.1.2 static-only: fixed wallpaper by default; carousel only when the
-    // Settings switch is on (default off). Smooth mode stops it. The custom
-    // wallpaper (sentinel index == frames.size) joins the rotation when present.
+    // Fixed wallpaper by default; carousel only when the Settings switch is
+    // on (default off). Smooth mode stops it. The custom wallpaper (sentinel
+    // index == frames.size) joins the rotation when present. Dynamic video
+    // wallpapers never join the carousel.
     LaunchedEffect(kind, autoPlay, smooth, customExists) {
-        if (kind != Prefs.BgKind.STATIC && autoPlay && !smooth) {
+        if ((kind == Prefs.BgKind.FRAMES || kind == Prefs.BgKind.CUSTOM) && autoPlay && !smooth) {
             while (true) {
                 delay(6000)
                 val total = frames.size + if (customExists) 1 else 0
@@ -694,6 +783,52 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                 if (index < frames.size) prefs.wallpaperIndex = index
             }
         }
+    }
+
+    // Dynamic video: play only while it is the selected wallpaper, smooth
+    // mode is off, and neither Settings nor the screensaver is covering it.
+    val dynPos = videoIndex.coerceIn(0, dynVideos.lastIndex)
+    val customVideoUriParsed = customVideoUriStr?.let { runCatching { Uri.parse(it) }.getOrNull() }
+    val dynSourceKey = if (kind == Prefs.BgKind.VIDEO) "b$dynPos" else "c$customVideoUriStr"
+    val dynamicPlaying = (kind == Prefs.BgKind.VIDEO || kind == Prefs.BgKind.CUSTOM_VIDEO) &&
+        !smooth && !showSettings && !saverOn
+    LaunchedEffect(dynSourceKey) { videoFailed = false }
+    LaunchedEffect(dynamicPlaying, videoFailed, dynSourceKey) {
+        val vv = videoView ?: return@LaunchedEffect
+        if (dynamicPlaying && !videoFailed) vv.start() else vv.pause()
+    }
+    // A selected dynamic wallpaper that cannot play (file deleted, USB pulled,
+    // unsupported format) falls back to the default frame instead of a black screen.
+    LaunchedEffect(videoFailed) {
+        if (videoFailed && (kind == Prefs.BgKind.VIDEO || kind == Prefs.BgKind.CUSTOM_VIDEO)) {
+            val wasCustom = kind == Prefs.BgKind.CUSTOM_VIDEO
+            kind = Prefs.BgKind.FRAMES
+            prefs.bgKind = Prefs.BgKind.FRAMES
+            panelMessage = if (wasCustom) {
+                "自定义动态壁纸播不了：文件被删、U盘拔出或格式不支持，已恢复默认壁纸"
+            } else {
+                "动态壁纸播不了，已恢复默认壁纸"
+            }
+        }
+    }
+    // Remembered custom video from a previous session: verify it is still readable.
+    LaunchedEffect(customVideoUriStr) {
+        if (kind == Prefs.BgKind.CUSTOM_VIDEO) {
+            val uri = customVideoUriParsed
+            val ok = uri != null && withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { true } ?: false
+                }.getOrDefault(false)
+            }
+            if (!ok) {
+                kind = Prefs.BgKind.FRAMES
+                prefs.bgKind = Prefs.BgKind.FRAMES
+                panelMessage = "找不到已保存的自定义视频（文件被删或U盘不在），已恢复默认壁纸，请重新选择"
+            }
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose { runCatching { videoView?.stopPlayback() } }
     }
 
     // Idle screensaver: checked every second, home only (never over Settings).
@@ -882,9 +1017,15 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
         val nv = ((v % frames.size) + frames.size) % frames.size
         index = nv; prefs.wallpaperIndex = nv
     }
+    fun setVideoIndex(v: Int) {
+        val nv = v.coerceIn(0, dynVideos.lastIndex)
+        videoIndex = nv; prefs.videoIndex = nv
+    }
 
     val framePos = index.coerceIn(0, frames.lastIndex)
     val switchValue = when {
+        kind == Prefs.BgKind.VIDEO -> "动态 · ${dynVideos[dynPos].name}"
+        kind == Prefs.BgKind.CUSTOM_VIDEO -> "自定义动态 · ${customVideoDisplayName.ifBlank { "本地视频" }}"
         kind == Prefs.BgKind.STATIC -> "内置静态横版"
         kind == Prefs.BgKind.CUSTOM && index >= frames.size -> "我的壁纸"
         else -> "%02d %s".format(framePos + 1, frames[framePos].name)
@@ -899,6 +1040,13 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
             else -> "已保存，点击更换"
         }) {
             launchCustomPicker()
+        },
+        DesktopTile("影", Color(0xFFDB2777), "自定义动态壁纸", when {
+            customVideoUriStr == null -> "从本地/U盘选mp4循环播放"
+            kind == Prefs.BgKind.CUSTOM_VIDEO -> "使用中，点击更换"
+            else -> "已保存 · ${customVideoDisplayName.ifBlank { "本地视频" }}"
+        }) {
+            launchCustomVideoPicker()
         },
     ).apply {
         if (customExists) {
@@ -965,7 +1113,7 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
             },
             DesktopTile("畅", Color(0xFFDB2777), "老电视流畅模式", if (smooth) "开" else "关") {
                 setSmooth(!smooth)
-                panelMessage = if (smooth) "流畅模式已开：停轮播，焦点框加粗" else "流畅模式已关"
+                panelMessage = if (smooth) "流畅模式已开：停轮播，动态壁纸只显示海报，焦点框加粗" else "流畅模式已关"
             },
             DesktopTile("壳", Color(0xFF4F46E5), "播放器壳", "打开") {
                 val ok = PlayerShell.open(context)
@@ -1009,8 +1157,52 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                 }
             },
     ) {
-        // ---- Fullscreen static wallpaper stage (16:9 TV). v0.1.2: static only, no video. ----
-        if (kind == Prefs.BgKind.STATIC) {
+        // ---- Fullscreen wallpaper stage (16:9 TV). Dynamic video loops sit on
+        // top of their poster (or the current frame for a custom video); smooth
+        // mode and playback failure show the still underneath, never black. ----
+        if (kind == Prefs.BgKind.VIDEO || kind == Prefs.BgKind.CUSTOM_VIDEO) {
+            if (kind == Prefs.BgKind.VIDEO) {
+                Image(
+                    painter = painterResource(dynVideos[dynPos].posterResId),
+                    contentDescription = dynVideos[dynPos].name,
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop,
+                )
+            } else {
+                Image(
+                    painter = painterResource(frames[framePos].resId),
+                    contentDescription = null,
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop,
+                )
+            }
+            if (!smooth && !videoFailed && (kind == Prefs.BgKind.VIDEO || customVideoUriParsed != null)) {
+                key(dynSourceKey) {
+                    AndroidView(
+                        factory = { ctx ->
+                            VideoView(ctx).apply {
+                                if (kind == Prefs.BgKind.VIDEO) {
+                                    setVideoURI(Uri.parse("android.resource://${ctx.packageName}/${dynVideos[dynPos].resId}"))
+                                } else if (customVideoUriParsed != null) {
+                                    setVideoURI(customVideoUriParsed)
+                                }
+                                setOnPreparedListener { mp ->
+                                    mp.isLooping = true
+                                    mp.setVolume(0f, 0f)
+                                    if (dynamicPlaying) start()
+                                }
+                                setOnErrorListener { _, _, _ ->
+                                    videoFailed = true
+                                    true
+                                }
+                                videoView = this
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
+        } else if (kind == Prefs.BgKind.STATIC) {
             val bmp = staticBitmap
             if (bmp != null) {
                 Image(
@@ -1209,6 +1401,11 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                 isCustomSelected = kind == Prefs.BgKind.CUSTOM && index >= frames.size,
                 hasCustom = customExists,
                 customVersion = customVersion,
+                hasCustomVideo = customVideoUriStr != null,
+                customVideoUriStr = customVideoUriStr,
+                customVideoName = customVideoDisplayName,
+                isCustomVideoSelected = kind == Prefs.BgKind.CUSTOM_VIDEO,
+                selectedVideoIndex = if (kind == Prefs.BgKind.VIDEO) dynPos else -1,
                 selectedFrameIndex = if (index < frames.size) index else -1,
                 tabRequesters = tabRequesters,
                 firstTileRequester = firstTileFr,
@@ -1231,6 +1428,31 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                     index = frames.size
                     showPicker = false
                     panelMessage = "已切换为我的壁纸"
+                },
+                onPickVideo = { vi ->
+                    setKind(Prefs.BgKind.VIDEO)
+                    setVideoIndex(vi)
+                    videoFailed = false
+                    showPicker = false
+                    panelMessage = if (smooth) {
+                        "已切换动态壁纸（流畅模式开着，先显示海报）"
+                    } else {
+                        "已切换为动态壁纸：${dynVideos[vi].name}（循环播放）"
+                    }
+                },
+                onPickCustomVideo = {
+                    if (customVideoUriStr == null) {
+                        panelMessage = "还没有自定义视频，先回桌面设置里选一个 mp4"
+                    } else {
+                        setKind(Prefs.BgKind.CUSTOM_VIDEO)
+                        videoFailed = false
+                        showPicker = false
+                        panelMessage = if (smooth) {
+                            "已切换为自定义动态壁纸（流畅模式开着，先显示默认画面）"
+                        } else {
+                            "已切换为自定义动态壁纸：${customVideoDisplayName.ifBlank { "本地视频" }}（循环播放）"
+                        }
+                    }
                 },
                 onLaunchApp = { app ->
                     val ok = AppScanner.launch(context, app)
@@ -1828,6 +2050,11 @@ private fun SettingsPopup(
     isCustomSelected: Boolean,
     hasCustom: Boolean,
     customVersion: Int,
+    hasCustomVideo: Boolean,
+    customVideoUriStr: String?,
+    customVideoName: String,
+    isCustomVideoSelected: Boolean,
+    selectedVideoIndex: Int,
     selectedFrameIndex: Int,
     tabRequesters: List<FocusRequester>,
     firstTileRequester: FocusRequester,
@@ -1836,6 +2063,8 @@ private fun SettingsPopup(
     onPickFrame: (Int) -> Unit,
     onPickStatic: () -> Unit,
     onPickCustom: () -> Unit,
+    onPickVideo: (Int) -> Unit,
+    onPickCustomVideo: () -> Unit,
     onLaunchApp: (TvApp) -> Unit,
     onAppMenu: (TvApp) -> Unit,
 ) {
@@ -1849,6 +2078,21 @@ private fun SettingsPopup(
         value = if (hasCustom) {
             withContext(Dispatchers.IO) {
                 decodeSampledBitmapFromFile(customWallpaperFile(context).absolutePath, 480)
+            }
+        } else {
+            null
+        }
+    }
+    val customVideoThumb by produceState<Bitmap?>(null, customVideoUriStr) {
+        value = if (hasCustomVideo && customVideoUriStr != null) {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val r = MediaMetadataRetriever()
+                    r.setDataSource(context, Uri.parse(customVideoUriStr!!))
+                    val bmp = r.getFrameAtTime(0)
+                    r.release()
+                    bmp?.let { Bitmap.createScaledBitmap(it, 480, 270, true) }
+                }.getOrNull()
             }
         } else {
             null
@@ -1903,7 +2147,7 @@ private fun SettingsPopup(
             if (showPicker) {
                 TvText("选择壁纸（点一张切换，返回回到桌面设置）", 24, bold = true)
                 TvText(
-                    "壁纸为原生 2340×1080 横版静态帧（共 11 张，本版起只有静态壁纸、无视频文件）；内置静态为横版尺寸放大图（不是原生8K）；我的壁纸为自定义图片（中心裁剪 16:9）。",
+                    "壁纸为原生 2340×1080 横版静态帧（共 11 张）；动态壁纸为内置 10 秒循环视频（流畅模式开着时只显示海报）；内置静态为横版尺寸放大图（不是原生8K）；我的壁纸为自定义图片（中心裁剪 16:9）；自定义动态壁纸为本地/U盘 mp4（循环播放）。",
                     17, alpha = 0.85f,
                 )
                 Spacer(modifier = Modifier.height(12.dp))
@@ -1913,7 +2157,7 @@ private fun SettingsPopup(
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    items(if (hasCustom) 13 else 12) { idx ->
+                    items(frames.size + dynVideos.size + 1 + (if (hasCustom) 1 else 0) + (if (hasCustomVideo) 1 else 0)) { idx ->
                         if (idx < frames.size) {
                             WallpaperThumb(
                                 title = "%02d %s".format(idx + 1, frames[idx].name),
@@ -1929,7 +2173,23 @@ private fun SettingsPopup(
                                     contentScale = ContentScale.Crop,
                                 )
                             }
-                        } else if (idx == frames.size) {
+                        } else if (idx < frames.size + dynVideos.size) {
+                            val vi = idx - frames.size
+                            WallpaperThumb(
+                                title = "动态 · ${dynVideos[vi].name}",
+                                subtitle = "内置循环 · 1280×720",
+                                isSelected = selectedVideoIndex == vi,
+                                firstRequester = null,
+                                onClick = { onPickVideo(vi) },
+                            ) {
+                                Image(
+                                    painter = painterResource(dynVideos[vi].posterResId),
+                                    contentDescription = dynVideos[vi].name,
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentScale = ContentScale.Crop,
+                                )
+                            }
+                        } else if (idx == frames.size + dynVideos.size) {
                             WallpaperThumb(
                                 title = "内置静态横版",
                                 subtitle = "尺寸放大 · 非原生8K",
@@ -1954,7 +2214,7 @@ private fun SettingsPopup(
                                     }
                                 }
                             }
-                        } else {
+                        } else if (hasCustom && idx == frames.size + dynVideos.size + 1) {
                             WallpaperThumb(
                                 title = "我的壁纸",
                                 subtitle = "自定义 · 中心裁剪16:9",
@@ -1976,6 +2236,31 @@ private fun SettingsPopup(
                                         contentAlignment = Alignment.Center,
                                     ) {
                                         TvText("我的壁纸", 18, bold = true)
+                                    }
+                                }
+                            }
+                        } else {
+                            WallpaperThumb(
+                                title = "自定义动态壁纸",
+                                subtitle = customVideoName.ifBlank { "本地 mp4 · 循环播放" },
+                                isSelected = isCustomVideoSelected,
+                                firstRequester = null,
+                                onClick = onPickCustomVideo,
+                            ) {
+                                val bmp = customVideoThumb
+                                if (bmp != null) {
+                                    Image(
+                                        bitmap = bmp.asImageBitmap(),
+                                        contentDescription = "自定义动态壁纸",
+                                        modifier = Modifier.fillMaxSize(),
+                                        contentScale = ContentScale.Crop,
+                                    )
+                                } else {
+                                    Box(
+                                        modifier = Modifier.fillMaxSize().background(Color(0xFF475569)),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        TvText("▶ 视频", 18, bold = true)
                                     }
                                 }
                             }
@@ -2008,7 +2293,7 @@ private fun SettingsPopup(
             } else {
                 if (category == SettingsCategory.DESKTOP) {
                     TvText(
-                        "壁纸为原生 2340×1080 静态帧 + 自定义壁纸；内置静态继续标尺寸放大、非原生8K。本版只有静态壁纸，无视频文件。",
+                        "壁纸为原生 2340×1080 静态帧 + 自定义壁纸 + 内置/自定义动态视频；内置静态继续标尺寸放大、非原生8K。流畅模式开着时动态只显示海报。",
                         17, alpha = 0.85f,
                     )
                     Spacer(modifier = Modifier.height(10.dp))
