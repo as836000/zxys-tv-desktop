@@ -44,6 +44,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
@@ -162,7 +164,7 @@ private enum class WallpaperPage { NONE, HUB, STATIC, DYNAMIC }
 
 private enum class TileGlyph {
     WALLPAPER, IMAGE, VIDEO, TRASH, PREV, NEXT, LOOP, HOME, MOON, SUN, REFRESH,
-    GAUGE, PLAY, FREEZE, UNFREEZE, RESTORE, DEFAULT_HOME,
+    GAUGE, PLAY, FREEZE, UNFREEZE, RESTORE, DEFAULT_HOME, CLOCK, CALENDAR,
 }
 
 private data class DesktopTile(
@@ -593,6 +595,12 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
     var actionFromHome by remember { mutableStateOf(false) }
     var wasAction by remember { mutableStateOf(false) }
     var saverMinutes by remember { mutableIntStateOf(prefs.saverMinutes) }
+    var clockSize by remember { mutableStateOf(prefs.clockSize) }
+    var calendarOn by remember { mutableStateOf(prefs.calendarOn) }
+    // v0.1.6 big-preview candidates in the wallpaper sub-pages. Switching only
+    // moves these; OK/confirm persists the candidate as the current wallpaper.
+    var staticPreviewIdx by remember { mutableIntStateOf(0) }
+    var dynamicPreviewIdx by remember { mutableIntStateOf(0) }
     var saverOn by remember { mutableStateOf(false) }
     var lastInteract by remember { mutableStateOf(SystemClock.uptimeMillis()) }
     var weatherEnabled by remember { mutableStateOf(prefs.weatherEnabled) }
@@ -675,6 +683,7 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                     prefs.bgKind = Prefs.BgKind.CUSTOM
                     index = frames.size
                     pushedStaticCurrentName = ""
+                    staticPreviewIdx = frames.size + 1
                     panelMessage = "我的壁纸已设置（中心裁剪 16:9）"
                     delay(220)
                     runCatching { wallpaperStaticFr.requestFocus() }
@@ -721,6 +730,7 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                     kind = Prefs.BgKind.CUSTOM_VIDEO
                     prefs.bgKind = Prefs.BgKind.CUSTOM_VIDEO
                     videoFailed = false
+                    dynamicPreviewIdx = dynVideos.size
                     panelMessage = "自定义动态壁纸已设置：$dispName（循环播放）" +
                         if (!persisted) "；没有长期读取权限，重启后可能要重新选一次" else "" +
                         if (smooth) "；流畅模式开着，现在先显示默认画面" else ""
@@ -1025,10 +1035,28 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                 runCatching { wallpaperHubFr.requestFocus() }
             }
             WallpaperPage.STATIC -> {
+                val pushedPos = if (pushedStaticCurrentName.isNotBlank()) {
+                    pushedStaticFiles.indexOfFirst { it.name == pushedStaticCurrentName }
+                } else -1
+                staticPreviewIdx = when {
+                    pushedPos >= 0 -> frames.size + 1 + (if (customExists) 1 else 0) + pushedPos
+                    kind == Prefs.BgKind.CUSTOM && index >= frames.size && customExists -> frames.size + 1
+                    kind == Prefs.BgKind.STATIC -> frames.size
+                    else -> index.coerceIn(0, frames.lastIndex)
+                }
                 delay(120)
                 runCatching { wallpaperStaticFr.requestFocus() }
             }
             WallpaperPage.DYNAMIC -> {
+                val pushedPos = if (kind == Prefs.BgKind.CUSTOM_VIDEO && customVideoUriStr != null) {
+                    pushedDynamicFiles.indexOfFirst { Uri.fromFile(it).toString() == customVideoUriStr }
+                } else -1
+                dynamicPreviewIdx = when {
+                    pushedPos >= 0 -> dynVideos.size + 1 + pushedPos
+                    kind == Prefs.BgKind.CUSTOM_VIDEO -> dynVideos.size
+                    kind == Prefs.BgKind.VIDEO -> dynPos
+                    else -> 0
+                }
                 delay(120)
                 runCatching { wallpaperDynamicFr.requestFocus() }
             }
@@ -1102,6 +1130,148 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
         videoIndex = nv; prefs.videoIndex = nv
     }
 
+    // ---- v0.1.6 wallpaper big-preview candidates ----
+    // Static order: 11 frames, built-in static, custom (if saved), pushed files.
+    // Dynamic order: 2 built-ins, custom video (if saved), pushed files.
+    fun staticCandidateCount(): Int =
+        frames.size + 1 + (if (customExists) 1 else 0) + pushedStaticFiles.size
+    fun dynamicCandidateCount(): Int =
+        dynVideos.size + (if (customVideoUriStr != null) 1 else 0) + pushedDynamicFiles.size
+    fun currentStaticCandidateIdx(): Int {
+        if (pushedStaticCurrentName.isNotBlank()) {
+            val pi = pushedStaticFiles.indexOfFirst { it.name == pushedStaticCurrentName }
+            if (pi >= 0) return frames.size + 1 + (if (customExists) 1 else 0) + pi
+        }
+        return when {
+            kind == Prefs.BgKind.CUSTOM && index >= frames.size && customExists -> frames.size + 1
+            kind == Prefs.BgKind.STATIC -> frames.size
+            else -> index.coerceIn(0, frames.lastIndex)
+        }
+    }
+    fun currentDynamicCandidateIdx(): Int {
+        if (kind == Prefs.BgKind.CUSTOM_VIDEO && customVideoUriStr != null) {
+            val pi = pushedDynamicFiles.indexOfFirst { Uri.fromFile(it).toString() == customVideoUriStr }
+            if (pi >= 0) return dynVideos.size + 1 + pi
+            return dynVideos.size
+        }
+        return if (kind == Prefs.BgKind.VIDEO) dynPos else 0
+    }
+    fun moveStaticPreview(dir: Int) {
+        val total = staticCandidateCount().coerceAtLeast(1)
+        staticPreviewIdx = ((staticPreviewIdx + dir) % total + total) % total
+    }
+    fun moveDynamicPreview(dir: Int) {
+        val total = dynamicCandidateCount().coerceAtLeast(1)
+        dynamicPreviewIdx = ((dynamicPreviewIdx + dir) % total + total) % total
+    }
+    fun pickPushedStatic(file: File) {
+        scope.launch {
+            panelMessage = "正在处理壁纸…"
+            val ok = withContext(Dispatchers.IO) { saveCustomWallpaper(context, Uri.fromFile(file)) }
+            if (ok) {
+                customExists = true
+                customVersion++
+                kind = Prefs.BgKind.CUSTOM
+                prefs.bgKind = Prefs.BgKind.CUSTOM
+                index = frames.size
+                pushedStaticCurrentName = file.name
+                val pi = pushedStaticFiles.indexOfFirst { it.name == file.name }
+                staticPreviewIdx = if (pi >= 0) frames.size + 2 + pi else frames.size + 1
+                panelMessage = "已切换为推送的静态壁纸：${file.name}"
+            } else {
+                panelMessage = "这个图片打不开，已保持当前壁纸不变"
+            }
+            delay(220)
+            runCatching { wallpaperStaticFr.requestFocus() }
+        }
+    }
+    fun pickPushedDynamic(file: File) {
+        scope.launch {
+            panelMessage = "正在处理视频…"
+            val uri = Uri.fromFile(file)
+            val playable = withContext(Dispatchers.IO) {
+                runCatching {
+                    val r = MediaMetadataRetriever()
+                    r.setDataSource(context, uri)
+                    val d = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                    r.release()
+                    !d.isNullOrBlank() && (d.toLongOrNull() ?: 0L) > 0L
+                }.getOrDefault(false)
+            }
+            if (playable) {
+                customVideoUriStr = uri.toString()
+                customVideoDisplayName = file.name
+                prefs.customVideoUri = uri.toString()
+                prefs.customVideoName = file.name
+                setKind(Prefs.BgKind.CUSTOM_VIDEO)
+                videoFailed = false
+                val pi = pushedDynamicFiles.indexOfFirst { it.name == file.name }
+                dynamicPreviewIdx = if (pi >= 0) dynVideos.size + 1 + pi else dynVideos.size
+                panelMessage = "已切换为推送的动态壁纸：${file.name}（循环播放）" +
+                    if (smooth) "；流畅模式开着，现在先显示默认画面" else ""
+            } else {
+                panelMessage = "这个视频打不开，已保持当前壁纸不变"
+            }
+            delay(220)
+            runCatching { wallpaperDynamicFr.requestFocus() }
+        }
+    }
+    // Confirm = the only preview action that persists a wallpaper (OK on the
+    // preview or on a thumbnail). Left/right and thumbnail focus only preview.
+    fun confirmStaticPreview() {
+        val idx = staticPreviewIdx.coerceIn(0, (staticCandidateCount() - 1).coerceAtLeast(0))
+        when {
+            idx < frames.size -> {
+                setKind(Prefs.BgKind.FRAMES)
+                setIndex(idx)
+                panelMessage = "已切换壁纸：%02d %s（原生 2340×1080 横版静态帧）".format(idx + 1, frames[idx].name)
+            }
+            idx == frames.size -> {
+                setKind(Prefs.BgKind.STATIC)
+                panelMessage = "已切换为内置静态壁纸（横版尺寸放大图，细节来自原图，不是原生8K）"
+            }
+            customExists && idx == frames.size + 1 -> {
+                kind = Prefs.BgKind.CUSTOM
+                prefs.bgKind = Prefs.BgKind.CUSTOM
+                index = frames.size
+                pushedStaticCurrentName = ""
+                panelMessage = "已切换为我的壁纸"
+            }
+            else -> {
+                val file = pushedStaticFiles.getOrNull(idx - (frames.size + 1 + (if (customExists) 1 else 0)))
+                if (file != null) pickPushedStatic(file)
+            }
+        }
+    }
+    fun confirmDynamicPreview() {
+        val idx = dynamicPreviewIdx.coerceIn(0, (dynamicCandidateCount() - 1).coerceAtLeast(0))
+        when {
+            idx < dynVideos.size -> {
+                setKind(Prefs.BgKind.VIDEO)
+                setVideoIndex(idx)
+                videoFailed = false
+                panelMessage = if (smooth) {
+                    "已切换动态壁纸（流畅模式开着，先显示海报）"
+                } else {
+                    "已切换为动态壁纸：${dynVideos[idx].name}（循环播放）"
+                }
+            }
+            customVideoUriStr != null && idx == dynVideos.size -> {
+                setKind(Prefs.BgKind.CUSTOM_VIDEO)
+                videoFailed = false
+                panelMessage = if (smooth) {
+                    "已切换为自定义动态壁纸（流畅模式开着，先显示默认画面）"
+                } else {
+                    "已切换为自定义动态壁纸：${customVideoDisplayName.ifBlank { "本地视频" }}（循环播放）"
+                }
+            }
+            else -> {
+                val file = pushedDynamicFiles.getOrNull(idx - (dynVideos.size + 1))
+                if (file != null) pickPushedDynamic(file)
+            }
+        }
+    }
+
     val framePos = index.coerceIn(0, frames.lastIndex)
     val switchValue = when {
         kind == Prefs.BgKind.VIDEO -> "动态 · ${dynVideos[dynPos].name}"
@@ -1116,6 +1286,29 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
         },
     ).apply {
         addAll(listOf(
+            DesktopTile(TileGlyph.CLOCK, "时钟大小", when (clockSize) {
+                Prefs.ClockSize.LARGE -> "大"
+                Prefs.ClockSize.MEDIUM -> "中（默认）"
+                Prefs.ClockSize.SMALL -> "小"
+            }) {
+                val next = when (clockSize) {
+                    Prefs.ClockSize.LARGE -> Prefs.ClockSize.MEDIUM
+                    Prefs.ClockSize.MEDIUM -> Prefs.ClockSize.SMALL
+                    Prefs.ClockSize.SMALL -> Prefs.ClockSize.LARGE
+                }
+                clockSize = next
+                prefs.clockSize = next
+                panelMessage = "时钟大小已设为：" + when (next) {
+                    Prefs.ClockSize.LARGE -> "大"
+                    Prefs.ClockSize.MEDIUM -> "中（默认）"
+                    Prefs.ClockSize.SMALL -> "小"
+                }
+            },
+            DesktopTile(TileGlyph.CALENDAR, "月历挂件", if (calendarOn) "开" else "关（默认）") {
+                calendarOn = !calendarOn
+                prefs.calendarOn = calendarOn
+                panelMessage = if (calendarOn) "月历挂件已开：显示在右上角" else "月历挂件已关"
+            },
             DesktopTile(TileGlyph.HOME, "首页图标", if (homeCustomized) "已自定义 · ${resolvedPinCount()}/5" else "默认顺序") {
                 showManageHome = true
                 wallpaperPage = WallpaperPage.NONE
@@ -1177,15 +1370,13 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
     }
 
     val staticTiles = mutableListOf(
-        DesktopTile(TileGlyph.PREV, "上一张", "静态壁纸") {
-            setKind(Prefs.BgKind.FRAMES)
-            if (index >= frames.size) setIndex(frames.lastIndex) else setIndex(index - 1)
-            panelMessage = "已切换到上一张静态壁纸"
+        DesktopTile(TileGlyph.PREV, "上一张", "预览上一张") {
+            moveStaticPreview(-1)
+            panelMessage = "预览上一张，按确定设为当前"
         },
-        DesktopTile(TileGlyph.NEXT, "下一张", "静态壁纸") {
-            setKind(Prefs.BgKind.FRAMES)
-            if (index >= frames.size) setIndex(0) else setIndex(index + 1)
-            panelMessage = "已切换到下一张静态壁纸"
+        DesktopTile(TileGlyph.NEXT, "下一张", "预览下一张") {
+            moveStaticPreview(1)
+            panelMessage = "预览下一张，按确定设为当前"
         },
         DesktopTile(TileGlyph.LOOP, "自动轮播", if (autoPlay) "开" else "关") {
             setAutoPlay(!autoPlay)
@@ -1209,6 +1400,7 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                     setKind(Prefs.BgKind.FRAMES)
                     setIndex(prefs.wallpaperIndex.coerceIn(0, frames.lastIndex))
                 }
+                staticPreviewIdx = index.coerceIn(0, frames.lastIndex)
                 panelMessage = "我的壁纸已删除，已恢复内置壁纸"
             })
         }
@@ -1367,9 +1559,22 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
             // Clock and date stay plain white as before.
             Box(modifier = Modifier.padding(start = 4.dp)) {
                 Column {
-                    TvText(timeText, if (smooth) 72 else 64, bold = true)
+                    // v0.1.6 clock three-stop. MEDIUM is byte-for-byte the 0.1.5
+                    // size (72 smooth / 64 normal, date 27/24); weather sizes
+                    // below are untouched in every stop (readable minimum).
+                    val clockTimeSize = when (clockSize) {
+                        Prefs.ClockSize.LARGE -> if (smooth) 88 else 80
+                        Prefs.ClockSize.SMALL -> if (smooth) 56 else 50
+                        Prefs.ClockSize.MEDIUM -> if (smooth) 72 else 64
+                    }
+                    val clockDateSize = when (clockSize) {
+                        Prefs.ClockSize.LARGE -> if (smooth) 30 else 27
+                        Prefs.ClockSize.SMALL -> if (smooth) 23 else 21
+                        Prefs.ClockSize.MEDIUM -> if (smooth) 27 else 24
+                    }
+                    TvText(timeText, clockTimeSize, bold = true)
                     Spacer(modifier = Modifier.height(4.dp))
-                    TvText(dateText, if (smooth) 27 else 24)
+                    TvText(dateText, clockDateSize)
                     Spacer(modifier = Modifier.height(8.dp))
                     val wd = weatherData
                     if (weatherEnabled && wd != null) {
@@ -1491,6 +1696,23 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
             }
         }
 
+        // ---- v0.1.6 month-calendar widget (display only, no focus) ----
+        // Top-right, clear of the top-left clock group and the bottom row.
+        // Dark translucent backing keeps dates readable on bright snow.
+        if (calendarOn) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 44.dp, end = 56.dp),
+            ) {
+                MonthCalendar(
+                    year = cal.get(Calendar.YEAR),
+                    month = cal.get(Calendar.MONTH) + 1,
+                    todayDay = cal.get(Calendar.DAY_OF_MONTH),
+                )
+            }
+        }
+
         // ---- Gray categorized settings popup ----
         if (showSettings) {
             SettingsPopup(
@@ -1526,6 +1748,18 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                 isCustomVideoSelected = kind == Prefs.BgKind.CUSTOM_VIDEO,
                 selectedVideoIndex = if (kind == Prefs.BgKind.VIDEO) dynPos else -1,
                 selectedFrameIndex = if (index < frames.size) index else -1,
+                staticPreviewIdx = staticPreviewIdx,
+                dynamicPreviewIdx = dynamicPreviewIdx,
+                staticCurrentIdx = currentStaticCandidateIdx()
+                    .coerceIn(0, (staticCandidateCount() - 1).coerceAtLeast(0)),
+                dynamicCurrentIdx = currentDynamicCandidateIdx()
+                    .coerceIn(0, (dynamicCandidateCount() - 1).coerceAtLeast(0)),
+                onStaticPreviewChange = { staticPreviewIdx = it },
+                onDynamicPreviewChange = { dynamicPreviewIdx = it },
+                onStaticPreviewMove = { moveStaticPreview(it) },
+                onDynamicPreviewMove = { moveDynamicPreview(it) },
+                onConfirmStaticPreview = { confirmStaticPreview() },
+                onConfirmDynamicPreview = { confirmDynamicPreview() },
                 tabRequesters = tabRequesters,
                 firstTileRequester = firstTileFr,
                 pickerFirstRequester = pickerFirstFr,
@@ -1534,21 +1768,25 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                 wallpaperStaticRequester = wallpaperStaticFr,
                 wallpaperDynamicRequester = wallpaperDynamicFr,
                 onPickFrame = { i ->
+                    staticPreviewIdx = i
                     setKind(Prefs.BgKind.FRAMES)
                     setIndex(i)
                     panelMessage = "已切换壁纸：%02d %s（原生 2340×1080 横版静态帧）".format(i + 1, frames[i].name)
                 },
                 onPickStatic = {
+                    staticPreviewIdx = frames.size
                     setKind(Prefs.BgKind.STATIC)
                     panelMessage = "已切换为内置静态壁纸（横版尺寸放大图，细节来自原图，不是原生8K）"
                 },
                 onPickCustom = {
+                    staticPreviewIdx = frames.size + 1
                     kind = Prefs.BgKind.CUSTOM
                     prefs.bgKind = Prefs.BgKind.CUSTOM
                     index = frames.size
                     panelMessage = "已切换为我的壁纸"
                 },
                 onPickVideo = { vi ->
+                    dynamicPreviewIdx = vi
                     setKind(Prefs.BgKind.VIDEO)
                     setVideoIndex(vi)
                     videoFailed = false
@@ -1562,6 +1800,7 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                     if (customVideoUriStr == null) {
                         panelMessage = "还没有自定义视频，先点上面「自定义动态壁纸」选一个 mp4"
                     } else {
+                        dynamicPreviewIdx = dynVideos.size
                         setKind(Prefs.BgKind.CUSTOM_VIDEO)
                         videoFailed = false
                             panelMessage = if (smooth) {
@@ -1571,54 +1810,8 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                         }
                     }
                 },
-                onPickPushedStatic = { file ->
-                    scope.launch {
-                        panelMessage = "正在处理壁纸…"
-                        val ok = withContext(Dispatchers.IO) { saveCustomWallpaper(context, Uri.fromFile(file)) }
-                        if (ok) {
-                            customExists = true
-                            customVersion++
-                            kind = Prefs.BgKind.CUSTOM
-                            prefs.bgKind = Prefs.BgKind.CUSTOM
-                            index = frames.size
-                            pushedStaticCurrentName = file.name
-                            panelMessage = "已切换为推送的静态壁纸：${file.name}"
-                        } else {
-                            panelMessage = "这个图片打不开，已保持当前壁纸不变"
-                        }
-                        delay(220)
-                        runCatching { wallpaperStaticFr.requestFocus() }
-                    }
-                },
-                onPickPushedDynamic = { file ->
-                    scope.launch {
-                        panelMessage = "正在处理视频…"
-                        val uri = Uri.fromFile(file)
-                        val playable = withContext(Dispatchers.IO) {
-                            runCatching {
-                                val r = MediaMetadataRetriever()
-                                r.setDataSource(context, uri)
-                                val d = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                                r.release()
-                                !d.isNullOrBlank() && (d.toLongOrNull() ?: 0L) > 0L
-                            }.getOrDefault(false)
-                        }
-                        if (playable) {
-                            customVideoUriStr = uri.toString()
-                            customVideoDisplayName = file.name
-                            prefs.customVideoUri = uri.toString()
-                            prefs.customVideoName = file.name
-                            setKind(Prefs.BgKind.CUSTOM_VIDEO)
-                            videoFailed = false
-                            panelMessage = "已切换为推送的动态壁纸：${file.name}（循环播放）" +
-                                if (smooth) "；流畅模式开着，现在先显示默认画面" else ""
-                        } else {
-                            panelMessage = "这个视频打不开，已保持当前壁纸不变"
-                        }
-                        delay(220)
-                        runCatching { wallpaperDynamicFr.requestFocus() }
-                    }
-                },
+                onPickPushedStatic = { file -> pickPushedStatic(file) },
+                onPickPushedDynamic = { file -> pickPushedDynamic(file) },
                 onLaunchApp = { app ->
                     val ok = AppScanner.launch(context, app)
                     if (!ok) panelMessage = "「${app.label}」暂时打不开"
@@ -2225,6 +2418,175 @@ private fun ManageHomeRow(
 }
 
 @Composable
+private fun MonthCalendar(year: Int, month: Int, todayDay: Int) {
+    val cal = remember(year, month) {
+        Calendar.getInstance().apply {
+            set(Calendar.YEAR, year)
+            set(Calendar.MONTH, month - 1)
+            set(Calendar.DAY_OF_MONTH, 1)
+        }
+    }
+    val firstDow = cal.get(Calendar.DAY_OF_WEEK) // Sun=1 .. Sat=7
+    val offset = (firstDow + 5) % 7 // Monday-first column (Mon=0 .. Sun=6)
+    val daysInMonth = cal.getActualMaximum(Calendar.DAY_OF_MONTH)
+    val rows = (offset + daysInMonth + 6) / 7
+    Column(
+        modifier = Modifier
+            .width(272.dp)
+            .clip(RoundedCornerShape(20.dp))
+            .background(Color(0xD9101622))
+            .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(20.dp))
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+    ) {
+        TvText("$year 年 $month 月", 20, bold = true, align = TextAlign.Center, modifier = Modifier.fillMaxWidth())
+        Spacer(modifier = Modifier.height(8.dp))
+        Row(modifier = Modifier.fillMaxWidth()) {
+            listOf("一", "二", "三", "四", "五", "六", "日").forEach { d ->
+                TvText(d, 16, bold = true, alpha = 0.85f, align = TextAlign.Center, modifier = Modifier.weight(1f))
+            }
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        for (r in 0 until rows) {
+            Row(modifier = Modifier.fillMaxWidth()) {
+                for (c in 0..6) {
+                    val dayNum = r * 7 + c - offset + 1
+                    Box(
+                        modifier = Modifier.weight(1f).height(30.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (dayNum in 1..daysInMonth) {
+                            if (dayNum == todayDay) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .clip(RoundedCornerShape(50))
+                                        .background(Color(0xFF7C3AED)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    TvText("$dayNum", 17, bold = true, shadowAlpha = 0.3f, shadowBlur = 3f)
+                                }
+                            } else {
+                                TvText("$dayNum", 17, alpha = 0.95f)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PreviewDots(total: Int, current: Int) {
+    if (total <= 0) return
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        for (i in 0 until total) {
+            Box(
+                modifier = Modifier
+                    .padding(horizontal = 2.dp)
+                    .size(if (i == current) 10.dp else 7.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(if (i == current) Color(0xFFA78BFA) else Color.White.copy(alpha = 0.45f)),
+            )
+        }
+    }
+}
+
+/** v0.1.6 wallpaper big preview: 16:9 poster/image on the left (the focusable
+ *  operable item: Left/Right switch candidate, OK confirms), name, resolution,
+ *  counter and dots on the right / below. Switching here never persists. */
+@Composable
+private fun WallpaperPreviewPane(
+    previewIdx: Int,
+    total: Int,
+    currentIdx: Int,
+    name: String,
+    resLine: String,
+    firstRequester: FocusRequester?,
+    onMove: (Int) -> Unit,
+    onConfirm: () -> Unit,
+    imageContent: @Composable () -> Unit,
+) {
+    var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(18.dp)
+    val idx = previewIdx.coerceIn(0, (total - 1).coerceAtLeast(0))
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+        Column(modifier = Modifier.width(480.dp)) {
+            Box(
+                modifier = Modifier
+                    .width(480.dp)
+                    .height(270.dp)
+                    .then(if (firstRequester != null) Modifier.focusRequester(firstRequester) else Modifier)
+                    .onFocusChanged { focused = it.isFocused }
+                    .onPreviewKeyEvent { ev ->
+                        if (ev.type == KeyEventType.KeyDown) {
+                            when (ev.key) {
+                                Key.DirectionLeft -> { onMove(-1); true }
+                                Key.DirectionRight -> { onMove(1); true }
+                                else -> false
+                            }
+                        } else false
+                    }
+                    .clip(shape)
+                    .background(PanelGrayTile)
+                    .border(if (focused) 4.dp else 1.5.dp, if (focused) PurpleFocus else Color.White.copy(alpha = 0.3f), shape)
+                    .clickable { onConfirm() },
+            ) {
+                imageContent()
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(10.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(Color.Black.copy(alpha = 0.72f))
+                        .padding(horizontal = 12.dp, vertical = 5.dp),
+                ) {
+                    TvText("${idx + 1} / $total", 17, bold = true, shadowAlpha = 0.3f, shadowBlur = 3f)
+                }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(10.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(Color.Black.copy(alpha = 0.72f))
+                        .padding(horizontal = 12.dp, vertical = 5.dp),
+                ) {
+                    TvText(if (idx == currentIdx) "当前壁纸" else "预览 · 按确定设为当前", 16, bold = true, shadowAlpha = 0.3f, shadowBlur = 3f)
+                }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            PreviewDots(total = total, current = idx)
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            TvText(name, 24, bold = true, maxLines = 2)
+            Spacer(modifier = Modifier.height(6.dp))
+            TvText(resLine, 19, alpha = 0.95f, maxLines = 2)
+            Spacer(modifier = Modifier.height(10.dp))
+            TvText(
+                if (idx == currentIdx) "这张已是当前壁纸" else "预览中，还不是当前壁纸",
+                19, color = Color(0xFFC4B5FD), maxLines = 1,
+            )
+            Spacer(modifier = Modifier.height(14.dp))
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(if (focused) Color(0xFF3B2A63) else PanelGrayTile)
+                    .border(if (focused) 3.dp else 1.dp, if (focused) PurpleFocus else Color.White.copy(alpha = 0.2f), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+            ) {
+                TvText("确定：设为当前壁纸", 20, bold = true, shadowAlpha = 0.3f, shadowBlur = 3f)
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            TvText("左右键切换候选 · 返回不改动", 17, alpha = 0.9f, maxLines = 1)
+        }
+    }
+}
+
+@Composable
 private fun SettingsPopup(
     smooth: Boolean,
     category: SettingsCategory,
@@ -2254,6 +2616,16 @@ private fun SettingsPopup(
     isCustomVideoSelected: Boolean,
     selectedVideoIndex: Int,
     selectedFrameIndex: Int,
+    staticPreviewIdx: Int,
+    dynamicPreviewIdx: Int,
+    staticCurrentIdx: Int,
+    dynamicCurrentIdx: Int,
+    onStaticPreviewChange: (Int) -> Unit,
+    onDynamicPreviewChange: (Int) -> Unit,
+    onStaticPreviewMove: (Int) -> Unit,
+    onDynamicPreviewMove: (Int) -> Unit,
+    onConfirmStaticPreview: () -> Unit,
+    onConfirmDynamicPreview: () -> Unit,
     tabRequesters: List<FocusRequester>,
     firstTileRequester: FocusRequester,
     pickerFirstRequester: FocusRequester,
@@ -2300,6 +2672,99 @@ private fun SettingsPopup(
         } else {
             null
         }
+    }
+    // v0.1.6 preview data: candidate totals, pushed-file resolution / big stills.
+    // Dynamic candidates only ever load a poster frame here (no video decode).
+    val staticBasePlusCustom = frames.size + 1 + (if (hasCustom) 1 else 0)
+    val staticTotal = staticBasePlusCustom + pushedStaticFiles.size
+    val dynTotal = dynVideos.size + (if (hasCustomVideo) 1 else 0) + pushedDynamicFiles.size
+    val sPreview = staticPreviewIdx.coerceIn(0, (staticTotal - 1).coerceAtLeast(0))
+    val dPreview = dynamicPreviewIdx.coerceIn(0, (dynTotal - 1).coerceAtLeast(0))
+    val pushedStaticPreviewFile: File? =
+        if (sPreview >= staticBasePlusCustom) pushedStaticFiles.getOrNull(sPreview - staticBasePlusCustom) else null
+    val pushedDynPreviewFile: File? =
+        if (dPreview >= dynVideos.size + 1) pushedDynamicFiles.getOrNull(dPreview - (dynVideos.size + 1)) else null
+    val customBigThumb by produceState<Bitmap?>(null, customVersion, hasCustom) {
+        value = if (hasCustom) {
+            withContext(Dispatchers.IO) {
+                decodeSampledBitmapFromFile(customWallpaperFile(context).absolutePath, 1280)
+            }
+        } else null
+    }
+    val pushedStaticBig by produceState<Bitmap?>(null, pushedStaticPreviewFile?.absolutePath) {
+        val f = pushedStaticPreviewFile
+        value = if (f != null) {
+            withContext(Dispatchers.IO) { decodeSampledBitmapFromFile(f.absolutePath, 1280) }
+        } else null
+    }
+    val pushedStaticRes by produceState("", pushedStaticPreviewFile?.absolutePath) {
+        val f = pushedStaticPreviewFile
+        value = if (f != null) {
+            withContext(Dispatchers.IO) {
+                val b = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(f.absolutePath, b)
+                if (b.outWidth > 0 && b.outHeight > 0) "${b.outWidth}×${b.outHeight}" else ""
+            }
+        } else ""
+    }
+    val pushedDynBig by produceState<Bitmap?>(null, pushedDynPreviewFile?.absolutePath) {
+        val f = pushedDynPreviewFile
+        value = if (f != null) {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val r = MediaMetadataRetriever()
+                    r.setDataSource(context, Uri.fromFile(f))
+                    val b = r.getFrameAtTime(0)
+                    r.release()
+                    b?.let { Bitmap.createScaledBitmap(it, 854, 480, true) }
+                }.getOrNull()
+            }
+        } else null
+    }
+    val dynPreviewRes by produceState("", dPreview, customVideoUriStr, pushedDynPreviewFile?.absolutePath) {
+        value = withContext(Dispatchers.IO) {
+            fun videoRes(retriever: MediaMetadataRetriever): String {
+                val w = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                val h = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                return if (w > 0 && h > 0) "${w}×${h}" else ""
+            }
+            when {
+                dPreview < dynVideos.size -> "1280×720 · 内置循环"
+                hasCustomVideo && dPreview == dynVideos.size && !customVideoUriStr.isNullOrBlank() -> {
+                    runCatching {
+                        val r = MediaMetadataRetriever()
+                        r.setDataSource(context, Uri.parse(customVideoUriStr!!))
+                        val s = videoRes(r)
+                        r.release()
+                        s
+                    }.getOrDefault("")
+                }
+                pushedDynPreviewFile != null -> {
+                    runCatching {
+                        val r = MediaMetadataRetriever()
+                        r.setDataSource(context, Uri.fromFile(pushedDynPreviewFile))
+                        val s = videoRes(r)
+                        r.release()
+                        s
+                    }.getOrDefault("")
+                }
+                else -> ""
+            }
+        }
+    }
+    val staticPreviewNameRes: Pair<String, String> = when {
+        sPreview < frames.size -> frames[sPreview].name to "2340×1080 · 原生横版帧"
+        sPreview == frames.size -> "内置静态横版" to "7680×4320 尺寸放大 · 细节来自原图，不是原生8K"
+        hasCustom && sPreview == frames.size + 1 -> "我的壁纸" to "1920×1080 · 我的图片（中心裁剪16:9）"
+        else -> (pushedStaticPreviewFile?.name ?: "推送图片") to
+            if (pushedStaticRes.isBlank()) "推送 · 静态图片" else "推送 · $pushedStaticRes"
+    }
+    val dynamicPreviewNameRes: Pair<String, String> = when {
+        dPreview < dynVideos.size -> "动态 · ${dynVideos[dPreview].name}" to dynPreviewRes
+        hasCustomVideo && dPreview == dynVideos.size -> customVideoName.ifBlank { "自定义动态壁纸" } to
+            if (dynPreviewRes.isBlank()) "自定义 · 本地视频" else "自定义 · $dynPreviewRes"
+        else -> (pushedDynPreviewFile?.name ?: "推送视频") to
+            if (dynPreviewRes.isBlank()) "推送 · mp4循环" else "推送 · $dynPreviewRes"
     }
     LaunchedEffect(showManageHome) {
         if (showManageHome) {
@@ -2381,7 +2846,86 @@ private fun SettingsPopup(
                     TvText("返回回到壁纸选择", 17, alpha = 0.92f)
                 }
                 Spacer(modifier = Modifier.height(6.dp))
-                TvText("原生 2340×1080 横版静态帧、内置静态横版（尺寸放大、非原生8K）、我的壁纸和推送图片都在这里选。自动轮播只轮换静态图片。", 18, alpha = 0.95f)
+                Column(
+                    modifier = Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()),
+                ) {
+                WallpaperPreviewPane(
+                    previewIdx = sPreview,
+                    total = staticTotal,
+                    currentIdx = staticCurrentIdx,
+                    name = staticPreviewNameRes.first,
+                    resLine = staticPreviewNameRes.second,
+                    firstRequester = wallpaperStaticRequester,
+                    onMove = onStaticPreviewMove,
+                    onConfirm = onConfirmStaticPreview,
+                ) {
+                    when {
+                        sPreview < frames.size -> {
+                            Image(
+                                painter = painterResource(frames[sPreview].resId),
+                                contentDescription = frames[sPreview].name,
+                                modifier = Modifier.fillMaxSize(),
+                                contentScale = ContentScale.Crop,
+                            )
+                        }
+                        sPreview == frames.size -> {
+                            val bmp = staticThumb
+                            if (bmp != null) {
+                                Image(
+                                    bitmap = bmp.asImageBitmap(),
+                                    contentDescription = "内置静态横版",
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentScale = ContentScale.Crop,
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier.fillMaxSize().background(Color(0xFF475569)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    TvText("静态图", 18, bold = true)
+                                }
+                            }
+                        }
+                        hasCustom && sPreview == frames.size + 1 -> {
+                            val bmp = customBigThumb ?: customThumb
+                            if (bmp != null) {
+                                Image(
+                                    bitmap = bmp.asImageBitmap(),
+                                    contentDescription = "我的壁纸",
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentScale = ContentScale.Crop,
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier.fillMaxSize().background(Color(0xFF475569)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    TvText("我的壁纸", 18, bold = true)
+                                }
+                            }
+                        }
+                        else -> {
+                            val bmp = pushedStaticBig
+                            if (bmp != null) {
+                                Image(
+                                    bitmap = bmp.asImageBitmap(),
+                                    contentDescription = pushedStaticPreviewFile?.name ?: "推送图片",
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentScale = ContentScale.Crop,
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier.fillMaxSize().background(Color(0xFF475569)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    TvText(pushedStaticPreviewFile?.name ?: "推送图片", 18, bold = true, maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(14.dp))
+                TvText("原生 2340×1080 横版静态帧、内置静态横版（尺寸放大、非原生8K）、我的壁纸和推送图片都在这里选。自动轮播只轮换静态图片。左右键或上一张/下一张只预览，按确定才设为当前。", 18, alpha = 0.95f)
                 TvText("推送目录：/sdcard/ZXYS/wallpapers/static/（播放器工具箱把图片推到这里后会列在下面的「选择静态壁纸」里）", 17, alpha = 0.9f)
                 Spacer(modifier = Modifier.height(12.dp))
                 LazyVerticalGrid(
@@ -2394,7 +2938,7 @@ private fun SettingsPopup(
                         DesktopSettingTile(
                             tile = tile,
                             smooth = smooth,
-                            firstRequester = if (tileIdx == 0) wallpaperStaticRequester else null,
+                            firstRequester = null,
                         )
                     }
                 }
@@ -2407,7 +2951,7 @@ private fun SettingsPopup(
                 val staticBaseCount = frames.size + 1 + (if (hasCustom) 1 else 0)
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(4),
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier.fillMaxWidth().height(340.dp),
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
@@ -2417,8 +2961,9 @@ private fun SettingsPopup(
                                 title = "%02d %s".format(idx + 1, frames[idx].name),
                                 subtitle = "原生2340×1080",
                                 isSelected = !isStaticSelected && selectedFrameIndex == idx,
-                                firstRequester = if (idx == 0) pickerFirstRequester else null,
-                                onClick = { onPickFrame(idx) },
+                                firstRequester = null,
+                                onFocused = { onStaticPreviewChange(idx) },
+                                onClick = { onStaticPreviewChange(idx); onPickFrame(idx) },
                             ) {
                                 Image(
                                     painter = painterResource(frames[idx].resId),
@@ -2433,7 +2978,8 @@ private fun SettingsPopup(
                                 subtitle = "尺寸放大 · 非原生8K",
                                 isSelected = isStaticSelected,
                                 firstRequester = null,
-                                onClick = onPickStatic,
+                                onFocused = { onStaticPreviewChange(frames.size) },
+                                onClick = { onStaticPreviewChange(frames.size); onPickStatic() },
                             ) {
                                 val bmp = staticThumb
                                 if (bmp != null) {
@@ -2458,7 +3004,8 @@ private fun SettingsPopup(
                                 subtitle = "自定义 · 中心裁剪16:9",
                                 isSelected = isCustomSelected,
                                 firstRequester = null,
-                                onClick = onPickCustom,
+                                onFocused = { onStaticPreviewChange(frames.size + 1) },
+                                onClick = { onStaticPreviewChange(frames.size + 1); onPickCustom() },
                             ) {
                                 val bmp = customThumb
                                 if (bmp != null) {
@@ -2488,7 +3035,8 @@ private fun SettingsPopup(
                                     subtitle = "推送 · 静态图片",
                                     isSelected = isCustomSelected && pushedStaticCurrentName == file.name,
                                     firstRequester = null,
-                                    onClick = { onPickPushedStatic(file) },
+                                    onFocused = { onStaticPreviewChange(idx) },
+                                    onClick = { onStaticPreviewChange(idx); onPickPushedStatic(file) },
                                 ) {
                                     val b = bmp
                                     if (b != null) {
@@ -2511,6 +3059,7 @@ private fun SettingsPopup(
                         }
                     }
                 }
+                }
             } else if (wallpaperPage == WallpaperPage.DYNAMIC) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     TvText("动态壁纸", 28, bold = true)
@@ -2518,7 +3067,68 @@ private fun SettingsPopup(
                     TvText("返回回到壁纸选择", 17, alpha = 0.92f)
                 }
                 Spacer(modifier = Modifier.height(6.dp))
-                TvText("流畅模式开着时，动态壁纸只显示海报、不播放视频；关掉流畅模式后才会循环播放。", 18, alpha = 0.95f)
+                Column(
+                    modifier = Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()),
+                ) {
+                WallpaperPreviewPane(
+                    previewIdx = dPreview,
+                    total = dynTotal,
+                    currentIdx = dynamicCurrentIdx,
+                    name = dynamicPreviewNameRes.first,
+                    resLine = dynamicPreviewNameRes.second,
+                    firstRequester = wallpaperDynamicRequester,
+                    onMove = onDynamicPreviewMove,
+                    onConfirm = onConfirmDynamicPreview,
+                ) {
+                    when {
+                        dPreview < dynVideos.size -> {
+                            Image(
+                                painter = painterResource(dynVideos[dPreview].posterResId),
+                                contentDescription = dynVideos[dPreview].name,
+                                modifier = Modifier.fillMaxSize(),
+                                contentScale = ContentScale.Crop,
+                            )
+                        }
+                        hasCustomVideo && dPreview == dynVideos.size -> {
+                            val bmp = customVideoThumb
+                            if (bmp != null) {
+                                Image(
+                                    bitmap = bmp.asImageBitmap(),
+                                    contentDescription = "自定义动态壁纸",
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentScale = ContentScale.Crop,
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier.fillMaxSize().background(Color(0xFF475569)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    TvText("视频", 18, bold = true)
+                                }
+                            }
+                        }
+                        else -> {
+                            val bmp = pushedDynBig
+                            if (bmp != null) {
+                                Image(
+                                    bitmap = bmp.asImageBitmap(),
+                                    contentDescription = pushedDynPreviewFile?.name ?: "推送视频",
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentScale = ContentScale.Crop,
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier.fillMaxSize().background(Color(0xFF475569)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    TvText(pushedDynPreviewFile?.name ?: "视频", 18, bold = true, maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(14.dp))
+                TvText("这里只显示海报帧，不在设置里播放视频。左右键只预览，按确定才设为当前。流畅模式开着时，动态壁纸只显示海报、不播放视频；关掉流畅模式后才会循环播放。", 18, alpha = 0.95f)
                 TvText("推送目录：/sdcard/ZXYS/wallpapers/dynamic/（播放器工具箱把 mp4 推到这里后会列在下面的「选择动态壁纸」里）", 17, alpha = 0.9f)
                 Spacer(modifier = Modifier.height(12.dp))
                 LazyVerticalGrid(
@@ -2531,7 +3141,7 @@ private fun SettingsPopup(
                         DesktopSettingTile(
                             tile = tile,
                             smooth = smooth,
-                            firstRequester = if (tileIdx == 0) wallpaperDynamicRequester else null,
+                            firstRequester = null,
                         )
                     }
                 }
@@ -2544,7 +3154,7 @@ private fun SettingsPopup(
                 val dynBaseCount = dynVideos.size + (if (hasCustomVideo) 1 else 0)
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(4),
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier.fillMaxWidth().height(340.dp),
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
@@ -2555,7 +3165,8 @@ private fun SettingsPopup(
                                 subtitle = "内置循环 · 1280×720",
                                 isSelected = selectedVideoIndex == idx,
                                 firstRequester = null,
-                                onClick = { onPickVideo(idx) },
+                                onFocused = { onDynamicPreviewChange(idx) },
+                                onClick = { onDynamicPreviewChange(idx); onPickVideo(idx) },
                             ) {
                                 Image(
                                     painter = painterResource(dynVideos[idx].posterResId),
@@ -2570,7 +3181,8 @@ private fun SettingsPopup(
                                 subtitle = customVideoName.ifBlank { "本地 mp4 · 循环播放" },
                                 isSelected = isCustomVideoSelected,
                                 firstRequester = null,
-                                onClick = onPickCustomVideo,
+                                onFocused = { onDynamicPreviewChange(dynVideos.size) },
+                                onClick = { onDynamicPreviewChange(dynVideos.size); onPickCustomVideo() },
                             ) {
                                 val bmp = customVideoThumb
                                 if (bmp != null) {
@@ -2608,7 +3220,8 @@ private fun SettingsPopup(
                                     subtitle = "推送 · mp4循环",
                                     isSelected = isCustomVideoSelected && customVideoUriStr == Uri.fromFile(file).toString(),
                                     firstRequester = null,
-                                    onClick = { onPickPushedDynamic(file) },
+                                    onFocused = { onDynamicPreviewChange(idx) },
+                                    onClick = { onDynamicPreviewChange(idx); onPickPushedDynamic(file) },
                                 ) {
                                     val b = bmp
                                     if (b != null) {
@@ -2630,6 +3243,7 @@ private fun SettingsPopup(
                             }
                         }
                     }
+                }
                 }
             } else if (showManageHome) {
                 TvText("首页图标管理（最多 5 个）", 24, bold = true)
@@ -2921,6 +3535,24 @@ private fun TileGlyphIcon(glyph: TileGlyph, modifier: Modifier = Modifier, tint:
                 }
                 drawPath(check, tint, style = Stroke(w))
             }
+            TileGlyph.CLOCK -> {
+                drawCircle(tint, r * 0.68f, c, style = Stroke(w))
+                drawLine(tint, c, Offset(c.x, c.y - r * 0.42f), w)
+                drawLine(tint, c, Offset(c.x + r * 0.34f, c.y + r * 0.1f), w)
+                drawCircle(tint, r * 0.09f, c)
+            }
+            TileGlyph.CALENDAR -> {
+                frame(0.72f, r * 0.16f)
+                drawLine(tint, Offset(c.x - r * 0.72f, c.y - r * 0.28f), Offset(c.x + r * 0.72f, c.y - r * 0.28f), w)
+                drawLine(tint, Offset(c.x - r * 0.38f, c.y - r * 0.68f), Offset(c.x - r * 0.38f, c.y - r * 0.38f), w)
+                drawLine(tint, Offset(c.x + r * 0.38f, c.y - r * 0.68f), Offset(c.x + r * 0.38f, c.y - r * 0.38f), w)
+                for (dx in listOf(-0.4f, 0f, 0.4f)) {
+                    drawCircle(tint, r * 0.08f, Offset(c.x + r * dx, c.y + r * 0.12f))
+                }
+                for (dx in listOf(-0.4f, 0f, 0.4f)) {
+                    drawCircle(tint, r * 0.08f, Offset(c.x + r * dx, c.y + r * 0.38f))
+                }
+            }
         }
     }
 }
@@ -3070,6 +3702,7 @@ private fun WallpaperThumb(
     isSelected: Boolean,
     firstRequester: FocusRequester?,
     onClick: () -> Unit,
+    onFocused: (() -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -3078,7 +3711,10 @@ private fun WallpaperThumb(
         modifier = Modifier
             .fillMaxWidth()
             .then(if (firstRequester != null) Modifier.focusRequester(firstRequester) else Modifier)
-            .onFocusChanged { focused = it.isFocused }
+            .onFocusChanged {
+                focused = it.isFocused
+                if (it.isFocused) onFocused?.invoke()
+            }
             .clickable { onClick() },
     ) {
         Box(

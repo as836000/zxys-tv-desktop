@@ -75,6 +75,20 @@ class Prefs(context: Context) {
             ?: emptyList()
         set(v) { sp.edit().putString(KEY_HOME_PINS, v.joinToString(",")).apply() }
 
+    enum class ClockSize { LARGE, MEDIUM, SMALL }
+
+    /** Home clock size (v0.1.6). Default MEDIUM is exactly the 0.1.5 home clock size. */
+    var clockSize: ClockSize
+        get() = runCatching {
+            ClockSize.valueOf(sp.getString(KEY_CLOCK_SIZE, ClockSize.MEDIUM.name) ?: ClockSize.MEDIUM.name)
+        }.getOrElse { ClockSize.MEDIUM }
+        set(v) { sp.edit().putString(KEY_CLOCK_SIZE, v.name).apply() }
+
+    /** Month-calendar widget on home (v0.1.6). Default off: home stays as in 0.1.5. */
+    var calendarOn: Boolean
+        get() = sp.getBoolean(KEY_CALENDAR_ON, false)
+        set(v) { sp.edit().putBoolean(KEY_CALENDAR_ON, v).apply() }
+
     /** Idle screensaver minutes; 0 = off. */
     var saverMinutes: Int
         get() = sp.getInt(KEY_SAVER_MINUTES, 0)
@@ -123,5 +137,7 @@ class Prefs(context: Context) {
         private const val KEY_WEATHER_CACHE = "weather_cache"
         private const val KEY_HOME_PROMPT_SHOWN = "home_prompt_shown"
         private const val KEY_ORIGINAL_HOME = "original_home_component"
+        private const val KEY_CLOCK_SIZE = "clock_size"
+        private const val KEY_CALENDAR_ON = "calendar_on"
     }
 }
