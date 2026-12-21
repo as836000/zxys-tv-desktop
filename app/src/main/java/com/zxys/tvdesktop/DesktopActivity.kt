@@ -10,6 +10,7 @@ import android.location.LocationListener
 import android.location.LocationManager
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.os.SystemClock
 import android.provider.Settings
 import android.content.Intent
@@ -34,6 +35,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -143,10 +145,11 @@ private val dynVideos = listOf(
 )
 
 private val PurpleFocus = Color(0xFFA78BFA)
-private val PanelGray = Color(0xFF2F333A)
-private val PanelGrayTile = Color(0xFF3A4049)
-private val PanelGrayTileFocused = Color(0xFF454C59)
-private val PanelGrayTab = Color(0xFF3D434D)
+// v0.1.5: near-black blue panel so white text stays readable on any wallpaper.
+private val PanelGray = Color(0xFF12161E)
+private val PanelGrayTile = Color(0xFF212936)
+private val PanelGrayTileFocused = Color(0xFF2E3A4F)
+private val PanelGrayTab = Color(0xFF212936)
 
 private enum class SettingsCategory(val label: String) {
     DESKTOP("桌面设置"),
@@ -155,9 +158,15 @@ private enum class SettingsCategory(val label: String) {
     ALL("全部应用"),
 }
 
+private enum class WallpaperPage { NONE, HUB, STATIC, DYNAMIC }
+
+private enum class TileGlyph {
+    WALLPAPER, IMAGE, VIDEO, TRASH, PREV, NEXT, LOOP, HOME, MOON, SUN, REFRESH,
+    GAUGE, PLAY, FREEZE, UNFREEZE, RESTORE, DEFAULT_HOME,
+}
+
 private data class DesktopTile(
-    val mark: String,
-    val color: Color,
+    val icon: TileGlyph,
     val title: String,
     val value: String,
     val onClick: () -> Unit,
@@ -328,6 +337,42 @@ private fun saveCustomWallpaper(context: Context, uri: Uri): Boolean {
         tmp.renameTo(outFile)
     } catch (t: Throwable) {
         false
+    }
+}
+
+
+/**
+ * Lists wallpapers pushed by the player toolbox into the shared convention
+ * directories (/sdcard/ZXYS/wallpapers/static|dynamic). Best-effort only:
+ * any failure (dir missing, no read access on newer Android) yields an
+ * empty list and the pickers stay the way to add custom wallpapers.
+ */
+private fun scanPushWallpapers(context: Context, subdir: String, exts: Set<String>): List<File> {
+    return try {
+        val roots = listOfNotNull(
+            runCatching { Environment.getExternalStorageDirectory() }.getOrNull(),
+            File("/sdcard"),
+        )
+        val seen = mutableSetOf<String>()
+        val out = mutableListOf<File>()
+        for (root in roots) {
+            val dir = File(root, "ZXYS/wallpapers/$subdir")
+            val files = try { dir.listFiles() } catch (t: Throwable) { null } ?: continue
+            for (f in files.sortedBy { it.name.lowercase() }) {
+                try {
+                    if (!f.isFile) continue
+                    if (f.extension.lowercase() !in exts) continue
+                    val key = f.name.lowercase() + "|" + f.length()
+                    if (!seen.add(key)) continue
+                    out.add(f)
+                    if (out.size >= 24) break
+                } catch (t: Throwable) { }
+            }
+            if (out.size >= 24) break
+        }
+        out
+    } catch (t: Throwable) {
+        emptyList()
     }
 }
 
@@ -535,7 +580,11 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
 
     var showSettings by remember { mutableStateOf(false) }
     var category by remember { mutableStateOf(SettingsCategory.DESKTOP) }
-    var showPicker by remember { mutableStateOf(false) }
+    var wallpaperPage by remember { mutableStateOf(WallpaperPage.NONE) }
+    val wallpaperHubFr = remember { FocusRequester() }
+    val wallpaperStaticFr = remember { FocusRequester() }
+    val wallpaperDynamicFr = remember { FocusRequester() }
+    var pushedStaticCurrentName by remember { mutableStateOf("") }
     var hasOpenedSettings by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     var panelMessage by remember { mutableStateOf<String?>(null) }
@@ -556,6 +605,17 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
     val homePromptConfirmFr = remember { FocusRequester() }
     var promptFocused by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    // Wallpapers pushed by the player toolbox (static to static dir, dynamic to dynamic dir).
+    val pushedStaticFiles by produceState<List<File>>(emptyList(), showSettings, wallpaperPage) {
+        value = if (showSettings && wallpaperPage == WallpaperPage.STATIC) {
+            withContext(Dispatchers.IO) { scanPushWallpapers(context, "static", setOf("jpg", "jpeg", "png", "webp", "bmp")) }
+        } else emptyList()
+    }
+    val pushedDynamicFiles by produceState<List<File>>(emptyList(), showSettings, wallpaperPage) {
+        value = if (showSettings && wallpaperPage == WallpaperPage.DYNAMIC) {
+            withContext(Dispatchers.IO) { scanPushWallpapers(context, "dynamic", setOf("mp4")) }
+        } else emptyList()
+    }
 
     fun appKeyOf(app: TvApp): String = "${app.packageName}/${app.className}"
     fun hasLocationPerm(): Boolean =
@@ -614,7 +674,10 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                     kind = Prefs.BgKind.CUSTOM
                     prefs.bgKind = Prefs.BgKind.CUSTOM
                     index = frames.size
+                    pushedStaticCurrentName = ""
                     panelMessage = "我的壁纸已设置（中心裁剪 16:9）"
+                    delay(220)
+                    runCatching { wallpaperStaticFr.requestFocus() }
                 } else {
                     panelMessage = "图片无法使用（格式不支持或文件损坏），已保持当前壁纸不变"
                 }
@@ -661,6 +724,8 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                     panelMessage = "自定义动态壁纸已设置：$dispName（循环播放）" +
                         if (!persisted) "；没有长期读取权限，重启后可能要重新选一次" else "" +
                         if (smooth) "；流畅模式开着，现在先显示默认画面" else ""
+                    delay(220)
+                    runCatching { wallpaperDynamicFr.requestFocus() }
                 } else {
                     panelMessage = "这个视频打不开（格式不支持或文件损坏），已保持当前壁纸不变"
                 }
@@ -929,7 +994,7 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
     val firstTileFr = remember { FocusRequester() }
     val pickerFirstFr = remember { FocusRequester() }
     val manageFirstFr = remember { FocusRequester() }
-    var wasPicker by remember { mutableStateOf(false) }
+    var wasWallpaper by remember { mutableStateOf(false) }
 
     LaunchedEffect(showSettings) {
         if (showSettings) {
@@ -939,7 +1004,7 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
             delay(140)
             runCatching { tabRequesters[category.ordinal].requestFocus() }
         } else {
-            showPicker = false
+            wallpaperPage = WallpaperPage.NONE
             if (hasOpenedSettings) {
                 delay(90)
                 if (homeApps.isNotEmpty()) runCatching { firstAppFr.requestFocus() }
@@ -953,15 +1018,28 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
             runCatching { firstAppFr.requestFocus() }
         }
     }
-    LaunchedEffect(showPicker) {
-        if (showPicker) {
-            delay(140)
-            runCatching { pickerFirstFr.requestFocus() }
-        } else if (wasPicker) {
-            delay(90)
-            runCatching { firstTileFr.requestFocus() }
+    LaunchedEffect(wallpaperPage) {
+        when (wallpaperPage) {
+            WallpaperPage.HUB -> {
+                delay(120)
+                runCatching { wallpaperHubFr.requestFocus() }
+            }
+            WallpaperPage.STATIC -> {
+                delay(120)
+                runCatching { wallpaperStaticFr.requestFocus() }
+            }
+            WallpaperPage.DYNAMIC -> {
+                delay(120)
+                runCatching { wallpaperDynamicFr.requestFocus() }
+            }
+            WallpaperPage.NONE -> {
+                if (showSettings && wasWallpaper) {
+                    delay(90)
+                    runCatching { firstTileFr.requestFocus() }
+                }
+            }
         }
-        wasPicker = showPicker
+        wasWallpaper = wallpaperPage != WallpaperPage.NONE
     }
 
     // Checked just after the first frame so the desktop itself opens instantly.
@@ -998,7 +1076,9 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
     BackHandler(enabled = showSettings) {
         when {
             showManageHome -> showManageHome = false
-            showPicker -> showPicker = false
+            wallpaperPage == WallpaperPage.STATIC || wallpaperPage == WallpaperPage.DYNAMIC ->
+                wallpaperPage = WallpaperPage.HUB
+            wallpaperPage == WallpaperPage.HUB -> wallpaperPage = WallpaperPage.NONE
             else -> showSettings = false
         }
     }
@@ -1031,56 +1111,16 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
         else -> "%02d %s".format(framePos + 1, frames[framePos].name)
     }
     val desktopTiles = mutableListOf(
-        DesktopTile("图", Color(0xFF7C3AED), "切换壁纸", switchValue) {
-            showPicker = true
-        },
-        DesktopTile("自", Color(0xFF0EA5E9), "自定义壁纸", when {
-            !customExists -> "从相册/U盘选择"
-            kind == Prefs.BgKind.CUSTOM && index >= frames.size -> "使用中，点击更换"
-            else -> "已保存，点击更换"
-        }) {
-            launchCustomPicker()
-        },
-        DesktopTile("影", Color(0xFFDB2777), "自定义动态壁纸", when {
-            customVideoUriStr == null -> "从本地/U盘选mp4循环播放"
-            kind == Prefs.BgKind.CUSTOM_VIDEO -> "使用中，点击更换"
-            else -> "已保存 · ${customVideoDisplayName.ifBlank { "本地视频" }}"
-        }) {
-            launchCustomVideoPicker()
+        DesktopTile(TileGlyph.WALLPAPER, "壁纸", switchValue) {
+            wallpaperPage = WallpaperPage.HUB
         },
     ).apply {
-        if (customExists) {
-            add(DesktopTile("删", Color(0xFFDC2626), "删除我的壁纸", "恢复内置壁纸") {
-                try { customWallpaperFile(context).delete() } catch (t: Throwable) { }
-                customExists = false
-                customVersion++
-                if (kind == Prefs.BgKind.CUSTOM) {
-                    setKind(Prefs.BgKind.FRAMES)
-                    setIndex(prefs.wallpaperIndex.coerceIn(0, frames.lastIndex))
-                }
-                panelMessage = "我的壁纸已删除，已恢复内置壁纸"
-            })
-        }
         addAll(listOf(
-            DesktopTile("‹", Color(0xFF2563EB), "上一张", "静态壁纸") {
-                setKind(Prefs.BgKind.FRAMES)
-                if (index >= frames.size) setIndex(frames.lastIndex) else setIndex(index - 1)
-                panelMessage = "已切换到上一张静态壁纸"
-            },
-            DesktopTile("›", Color(0xFF2563EB), "下一张", "静态壁纸") {
-                setKind(Prefs.BgKind.FRAMES)
-                if (index >= frames.size) setIndex(0) else setIndex(index + 1)
-                panelMessage = "已切换到下一张静态壁纸"
-            },
-            DesktopTile("轮", Color(0xFF059669), "自动轮播", if (autoPlay) "开" else "关") {
-                setAutoPlay(!autoPlay)
-                panelMessage = if (autoPlay) "自动轮播已开（每6秒换一张）" else "自动轮播已关"
-            },
-            DesktopTile("首", Color(0xFF9333EA), "首页图标", if (homeCustomized) "已自定义 · ${resolvedPinCount()}/5" else "默认顺序") {
+            DesktopTile(TileGlyph.HOME, "首页图标", if (homeCustomized) "已自定义 · ${resolvedPinCount()}/5" else "默认顺序") {
                 showManageHome = true
-                showPicker = false
+                wallpaperPage = WallpaperPage.NONE
             },
-            DesktopTile("眠", Color(0xFF334155), "闲置屏保", if (saverMinutes == 0) "关" else "${saverMinutes}分钟无操作") {
+            DesktopTile(TileGlyph.MOON, "闲置屏保", if (saverMinutes == 0) "关" else "${saverMinutes}分钟无操作") {
                 val options = listOf(0, 2, 5, 10)
                 val next = options[(options.indexOf(saverMinutes).coerceAtLeast(0) + 1) % options.size]
                 saverMinutes = next
@@ -1088,7 +1128,7 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                 lastInteract = SystemClock.uptimeMillis()
                 panelMessage = if (next == 0) "闲置屏保已关" else "闲置屏保已开：${next}分钟无操作进入，按任意键退出"
             },
-            DesktopTile("天", Color(0xFFF59E0B), "真实天气", when {
+            DesktopTile(TileGlyph.SUN, "真实天气", when {
                 !weatherEnabled -> "关（显示示意天气）"
                 weatherBusy -> "更新中…"
                 weatherData != null -> "${weatherData!!.city} ${weatherData!!.temp}° ${wxLabel(weatherData!!.code)}"
@@ -1102,7 +1142,7 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                     panelMessage = "真实天气已关，显示示意天气"
                 }
             },
-            DesktopTile("刷", Color(0xFF0891B2), "刷新天气", if (weatherBusy) "更新中…" else "手动刷新") {
+            DesktopTile(TileGlyph.REFRESH, "刷新天气", if (weatherBusy) "更新中…" else "手动刷新") {
                 if (!weatherEnabled) {
                     panelMessage = "请先开启真实天气（上一项）"
                 } else if (hasLocationPerm()) {
@@ -1111,22 +1151,78 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                     locationPermLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
                 }
             },
-            DesktopTile("畅", Color(0xFFDB2777), "老电视流畅模式", if (smooth) "开" else "关") {
+            DesktopTile(TileGlyph.GAUGE, "老电视流畅模式", if (smooth) "开" else "关") {
                 setSmooth(!smooth)
                 panelMessage = if (smooth) "流畅模式已开：停轮播，动态壁纸只显示海报，焦点框加粗" else "流畅模式已关"
             },
-            DesktopTile("壳", Color(0xFF4F46E5), "播放器壳", "打开") {
+            DesktopTile(TileGlyph.PLAY, "播放器壳", "打开") {
                 val ok = PlayerShell.open(context)
                 panelMessage = if (ok) null else "未安装播放器壳，无法打开"
             },
-            DesktopTile("复", Color(0xFF65A30D), "恢复原桌面", "恢复") {
+            DesktopTile(TileGlyph.FREEZE, "冻结开机广告", "点此打开助手并冻结") {
+                val ok = FreezeAdvert.open(context, "hide_ad")
+                panelMessage = if (ok) null else "未安装桌面冻结助手，无法冻结开机广告"
+            },
+            DesktopTile(TileGlyph.UNFREEZE, "解冻开机广告", "恢复开机广告") {
+                val ok = FreezeAdvert.open(context, "show_ad")
+                panelMessage = if (ok) null else "未安装桌面冻结助手，无法解冻开机广告"
+            },
+            DesktopTile(TileGlyph.RESTORE, "恢复原桌面", "恢复") {
                 panelMessage = HomeManager.restoreOriginal(context, prefs)
             },
-            DesktopTile("默", Color(0xFF64748B), "设为默认桌面（开机自启）", if (isDefaultHome) "已是默认桌面" else "点此确认一次") {
+            DesktopTile(TileGlyph.DEFAULT_HOME, "设为默认桌面（开机自启）", if (isDefaultHome) "已是默认桌面" else "点此确认一次") {
                 requestDefaultHome(false)
             },
         ))
     }
+
+    val staticTiles = mutableListOf(
+        DesktopTile(TileGlyph.PREV, "上一张", "静态壁纸") {
+            setKind(Prefs.BgKind.FRAMES)
+            if (index >= frames.size) setIndex(frames.lastIndex) else setIndex(index - 1)
+            panelMessage = "已切换到上一张静态壁纸"
+        },
+        DesktopTile(TileGlyph.NEXT, "下一张", "静态壁纸") {
+            setKind(Prefs.BgKind.FRAMES)
+            if (index >= frames.size) setIndex(0) else setIndex(index + 1)
+            panelMessage = "已切换到下一张静态壁纸"
+        },
+        DesktopTile(TileGlyph.LOOP, "自动轮播", if (autoPlay) "开" else "关") {
+            setAutoPlay(!autoPlay)
+            panelMessage = if (autoPlay) "自动轮播已开（每6秒换一张）" else "自动轮播已关"
+        },
+        DesktopTile(TileGlyph.IMAGE, "自定义静态壁纸", when {
+            !customExists -> "从相册/U盘选择"
+            kind == Prefs.BgKind.CUSTOM && index >= frames.size -> "使用中，点击更换"
+            else -> "已保存，点击更换"
+        }) {
+            launchCustomPicker()
+        },
+    ).apply {
+        if (customExists) {
+            add(DesktopTile(TileGlyph.TRASH, "删除我的壁纸", "恢复内置壁纸") {
+                try { customWallpaperFile(context).delete() } catch (t: Throwable) { }
+                customExists = false
+                customVersion++
+                pushedStaticCurrentName = ""
+                if (kind == Prefs.BgKind.CUSTOM) {
+                    setKind(Prefs.BgKind.FRAMES)
+                    setIndex(prefs.wallpaperIndex.coerceIn(0, frames.lastIndex))
+                }
+                panelMessage = "我的壁纸已删除，已恢复内置壁纸"
+            })
+        }
+    }
+
+    val dynamicTiles = listOf(
+        DesktopTile(TileGlyph.VIDEO, "自定义动态壁纸", when {
+            customVideoUriStr == null -> "从本地/U盘选mp4循环播放"
+            kind == Prefs.BgKind.CUSTOM_VIDEO -> "使用中，点击更换"
+            else -> "已保存 · ${customVideoDisplayName.ifBlank { "本地视频" }}"
+        }) {
+            launchCustomVideoPicker()
+        },
+    )
 
     val cal = remember(nowMillis) { Calendar.getInstance().apply { timeInMillis = nowMillis } }
     val timeText = remember(nowMillis) {
@@ -1336,21 +1432,37 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
             Spacer(modifier = Modifier.weight(1f))
 
             if (message != null) {
-                TvText(message ?: "", 22, bold = true, modifier = Modifier.padding(bottom = 14.dp))
+                Box(
+                    modifier = Modifier
+                        .padding(bottom = 14.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(Color.Black.copy(alpha = 0.62f))
+                        .padding(horizontal = 18.dp, vertical = 8.dp),
+                ) {
+                    TvText(message ?: "", 22, bold = true, shadowAlpha = 0.4f, shadowBlur = 4f)
+                }
             }
 
-            // Bottom row: at most 5 bare app icons (left) + bare Settings gear (right, separate).
+            // Bottom row: at most 5 bare app icons (left) + dark-chassis Settings entry (right, separate).
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(26.dp),
                 verticalAlignment = Alignment.Bottom,
             ) {
                 if (homeApps.isEmpty()) {
-                    TvText(
-                        if (apps.isEmpty()) "正在扫描已安装应用…" else "还没有固定到首页的应用（去设置里固定）",
-                        20,
-                        modifier = Modifier.padding(vertical = 18.dp),
-                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(Color.Black.copy(alpha = 0.58f))
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                    ) {
+                        TvText(
+                            if (apps.isEmpty()) "正在扫描已安装应用…" else "还没有固定到首页的应用（去设置里固定）",
+                            20,
+                            shadowAlpha = 0.4f,
+                            shadowBlur = 4f,
+                        )
+                    }
                 } else {
                     homeApps.forEachIndexed { idx, app ->
                         HomeAppIcon(
@@ -1386,12 +1498,19 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                 category = category,
                 onCategory = { c ->
                     category = c
-                    showPicker = false
+                    wallpaperPage = WallpaperPage.NONE
                     showManageHome = false
                 },
-                showPicker = showPicker,
+                wallpaperPage = wallpaperPage,
+                onWallpaperPage = { wallpaperPage = it },
                 showManageHome = showManageHome,
                 desktopTiles = desktopTiles,
+                staticTiles = staticTiles,
+                dynamicTiles = dynamicTiles,
+                currentWallpaperValue = switchValue,
+                pushedStaticFiles = pushedStaticFiles,
+                pushedDynamicFiles = pushedDynamicFiles,
+                pushedStaticCurrentName = pushedStaticCurrentName,
                 thirdPartyApps = thirdPartyApps,
                 systemApps = systemApps,
                 allApps = apps,
@@ -1411,29 +1530,28 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                 firstTileRequester = firstTileFr,
                 pickerFirstRequester = pickerFirstFr,
                 manageFirstRequester = manageFirstFr,
+                wallpaperHubRequester = wallpaperHubFr,
+                wallpaperStaticRequester = wallpaperStaticFr,
+                wallpaperDynamicRequester = wallpaperDynamicFr,
                 onPickFrame = { i ->
                     setKind(Prefs.BgKind.FRAMES)
                     setIndex(i)
-                    showPicker = false
                     panelMessage = "已切换壁纸：%02d %s（原生 2340×1080 横版静态帧）".format(i + 1, frames[i].name)
                 },
                 onPickStatic = {
                     setKind(Prefs.BgKind.STATIC)
-                    showPicker = false
                     panelMessage = "已切换为内置静态壁纸（横版尺寸放大图，细节来自原图，不是原生8K）"
                 },
                 onPickCustom = {
                     kind = Prefs.BgKind.CUSTOM
                     prefs.bgKind = Prefs.BgKind.CUSTOM
                     index = frames.size
-                    showPicker = false
                     panelMessage = "已切换为我的壁纸"
                 },
                 onPickVideo = { vi ->
                     setKind(Prefs.BgKind.VIDEO)
                     setVideoIndex(vi)
                     videoFailed = false
-                    showPicker = false
                     panelMessage = if (smooth) {
                         "已切换动态壁纸（流畅模式开着，先显示海报）"
                     } else {
@@ -1442,16 +1560,63 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                 },
                 onPickCustomVideo = {
                     if (customVideoUriStr == null) {
-                        panelMessage = "还没有自定义视频，先回桌面设置里选一个 mp4"
+                        panelMessage = "还没有自定义视频，先点上面「自定义动态壁纸」选一个 mp4"
                     } else {
                         setKind(Prefs.BgKind.CUSTOM_VIDEO)
                         videoFailed = false
-                        showPicker = false
-                        panelMessage = if (smooth) {
+                            panelMessage = if (smooth) {
                             "已切换为自定义动态壁纸（流畅模式开着，先显示默认画面）"
                         } else {
                             "已切换为自定义动态壁纸：${customVideoDisplayName.ifBlank { "本地视频" }}（循环播放）"
                         }
+                    }
+                },
+                onPickPushedStatic = { file ->
+                    scope.launch {
+                        panelMessage = "正在处理壁纸…"
+                        val ok = withContext(Dispatchers.IO) { saveCustomWallpaper(context, Uri.fromFile(file)) }
+                        if (ok) {
+                            customExists = true
+                            customVersion++
+                            kind = Prefs.BgKind.CUSTOM
+                            prefs.bgKind = Prefs.BgKind.CUSTOM
+                            index = frames.size
+                            pushedStaticCurrentName = file.name
+                            panelMessage = "已切换为推送的静态壁纸：${file.name}"
+                        } else {
+                            panelMessage = "这个图片打不开，已保持当前壁纸不变"
+                        }
+                        delay(220)
+                        runCatching { wallpaperStaticFr.requestFocus() }
+                    }
+                },
+                onPickPushedDynamic = { file ->
+                    scope.launch {
+                        panelMessage = "正在处理视频…"
+                        val uri = Uri.fromFile(file)
+                        val playable = withContext(Dispatchers.IO) {
+                            runCatching {
+                                val r = MediaMetadataRetriever()
+                                r.setDataSource(context, uri)
+                                val d = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                                r.release()
+                                !d.isNullOrBlank() && (d.toLongOrNull() ?: 0L) > 0L
+                            }.getOrDefault(false)
+                        }
+                        if (playable) {
+                            customVideoUriStr = uri.toString()
+                            customVideoDisplayName = file.name
+                            prefs.customVideoUri = uri.toString()
+                            prefs.customVideoName = file.name
+                            setKind(Prefs.BgKind.CUSTOM_VIDEO)
+                            videoFailed = false
+                            panelMessage = "已切换为推送的动态壁纸：${file.name}（循环播放）" +
+                                if (smooth) "；流畅模式开着，现在先显示默认画面" else ""
+                        } else {
+                            panelMessage = "这个视频打不开，已保持当前壁纸不变"
+                        }
+                        delay(220)
+                        runCatching { wallpaperDynamicFr.requestFocus() }
                     }
                 },
                 onLaunchApp = { app ->
@@ -1721,7 +1886,18 @@ private fun HomeAppIcon(
             }
         }
         Spacer(modifier = Modifier.height(8.dp))
-        TvText(app.label, 18, bold = focused, maxLines = 1, align = TextAlign.Center)
+        // v0.1.5: faint dark capsule behind the label only (no big frame), so
+        // white text stays readable on bright wallpapers like snow.
+        Box(
+            modifier = Modifier
+                .width(104.dp)
+                .clip(RoundedCornerShape(50))
+                .background(Color.Black.copy(alpha = if (focused) 0.78f else 0.58f))
+                .padding(horizontal = 10.dp, vertical = 5.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            TvText(app.label, 18, bold = focused, maxLines = 1, align = TextAlign.Center, shadowAlpha = 0.4f, shadowBlur = 4f)
+        }
     }
 }
 
@@ -1732,11 +1908,11 @@ private fun HomeSettingsIcon(
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(22.dp)
+    val shape = RoundedCornerShape(28.dp)
     val liftPx = with(LocalDensity.current) { 8.dp.toPx() }
     Column(
         modifier = Modifier
-            .width(112.dp)
+            .width(132.dp)
             .padding(horizontal = 4.dp, vertical = 2.dp)
             .focusRequester(requester)
             .onFocusChanged { focused = it.isFocused }
@@ -1744,30 +1920,45 @@ private fun HomeSettingsIcon(
             .clickable { onClick() },
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
+        // v0.1.5: gear sits on an opaque dark chassis so it stays visible on the
+        // brightest (snow) wallpaper; focus fills purple-dark + thick border.
         Box(
             modifier = Modifier
-                .size(84.dp)
+                .size(96.dp)
                 .graphicsLayer {
-                    val s = if (focused) 1.45f else 1f
-                    scaleX = s; scaleY = s
+                    val sc = if (focused) 1.22f else 1f
+                    scaleX = sc; scaleY = sc
                     transformOrigin = TransformOrigin(0.5f, 1f)
                 }
                 .clip(shape)
-                .then(
-                    if (focused) Modifier
-                        .background(PurpleFocus.copy(alpha = 0.22f))
-                        .border(if (smooth) 5.dp else 3.dp, PurpleFocus, shape)
-                    else Modifier
+                .background(if (focused) Color(0xFF3B2A63) else Color(0xF01A2233))
+                .border(
+                    if (focused) (if (smooth) 6.dp else 4.dp) else 1.5.dp,
+                    if (focused) PurpleFocus else Color.White.copy(alpha = 0.45f),
+                    shape,
                 ),
             contentAlignment = Alignment.Center,
         ) {
             GearIcon(
-                color = if (focused) Color(0xFFDDD6FE) else Color.White,
-                modifier = Modifier.size(72.dp),
+                color = Color.White,
+                modifier = Modifier.size(80.dp),
             )
         }
-        Spacer(modifier = Modifier.height(8.dp))
-        TvText("设置", 18, bold = focused)
+        Spacer(modifier = Modifier.height(10.dp))
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(50))
+                .background(if (focused) Color(0xFF3B2A63) else Color(0xF01A2233))
+                .border(
+                    1.dp,
+                    if (focused) PurpleFocus else Color.White.copy(alpha = 0.35f),
+                    RoundedCornerShape(50),
+                )
+                .padding(horizontal = 20.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            TvText("设置", 21, bold = true, shadowAlpha = 0.3f, shadowBlur = 4f)
+        }
     }
 }
 
@@ -2038,9 +2229,16 @@ private fun SettingsPopup(
     smooth: Boolean,
     category: SettingsCategory,
     onCategory: (SettingsCategory) -> Unit,
-    showPicker: Boolean,
+    wallpaperPage: WallpaperPage,
+    onWallpaperPage: (WallpaperPage) -> Unit,
     showManageHome: Boolean,
     desktopTiles: List<DesktopTile>,
+    staticTiles: List<DesktopTile>,
+    dynamicTiles: List<DesktopTile>,
+    currentWallpaperValue: String,
+    pushedStaticFiles: List<File>,
+    pushedDynamicFiles: List<File>,
+    pushedStaticCurrentName: String,
     thirdPartyApps: List<TvApp>,
     systemApps: List<TvApp>,
     allApps: List<TvApp>,
@@ -2060,11 +2258,16 @@ private fun SettingsPopup(
     firstTileRequester: FocusRequester,
     pickerFirstRequester: FocusRequester,
     manageFirstRequester: FocusRequester,
+    wallpaperHubRequester: FocusRequester,
+    wallpaperStaticRequester: FocusRequester,
+    wallpaperDynamicRequester: FocusRequester,
     onPickFrame: (Int) -> Unit,
     onPickStatic: () -> Unit,
     onPickCustom: () -> Unit,
     onPickVideo: (Int) -> Unit,
     onPickCustomVideo: () -> Unit,
+    onPickPushedStatic: (File) -> Unit,
+    onPickPushedDynamic: (File) -> Unit,
     onLaunchApp: (TvApp) -> Unit,
     onAppMenu: (TvApp) -> Unit,
 ) {
@@ -2126,7 +2329,7 @@ private fun SettingsPopup(
                         TvText(panelMessage, 20, bold = true, color = Color(0xFFDDD6FE), maxLines = 1)
                     }
                 }
-                TvText("上方切换分类 · 菜单键打开应用动作 · 返回关闭", 17, alpha = 0.75f)
+                TvText("上方切换分类 · 菜单键打开应用动作 · 返回关闭", 17, alpha = 0.92f)
             }
             Spacer(modifier = Modifier.height(14.dp))
 
@@ -2135,7 +2338,7 @@ private fun SettingsPopup(
                 SettingsCategory.entries.forEachIndexed { i, cat ->
                     SettingsTab(
                         label = cat.label,
-                        selected = category == cat && !showPicker && !showManageHome,
+                        selected = category == cat && wallpaperPage == WallpaperPage.NONE && !showManageHome,
                         requester = tabRequesters.getOrNull(i),
                         smooth = smooth,
                         onClick = { onCategory(cat) },
@@ -2144,20 +2347,71 @@ private fun SettingsPopup(
             }
             Spacer(modifier = Modifier.height(16.dp))
 
-            if (showPicker) {
-                TvText("选择壁纸（点一张切换，返回回到桌面设置）", 24, bold = true)
-                TvText(
-                    "壁纸为原生 2340×1080 横版静态帧（共 11 张）；动态壁纸为内置 10 秒循环视频（流畅模式开着时只显示海报）；内置静态为横版尺寸放大图（不是原生8K）；我的壁纸为自定义图片（中心裁剪 16:9）；自定义动态壁纸为本地/U盘 mp4（循环播放）。",
-                    17, alpha = 0.85f,
-                )
+            if (wallpaperPage == WallpaperPage.HUB) {
+                TvText("壁纸", 28, bold = true)
+                Spacer(modifier = Modifier.height(6.dp))
+                TvText("当前：$currentWallpaperValue。先选静态壁纸还是动态壁纸，返回回到桌面设置。", 19, alpha = 0.95f)
+                Spacer(modifier = Modifier.height(18.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(18.dp),
+                ) {
+                    WallpaperHubCard(
+                        icon = TileGlyph.IMAGE,
+                        title = "静态壁纸",
+                        subtitle = "内置静态帧 · 我的图片 · 推送图片",
+                        firstRequester = wallpaperHubRequester,
+                        onClick = { onWallpaperPage(WallpaperPage.STATIC) },
+                    )
+                    WallpaperHubCard(
+                        icon = TileGlyph.VIDEO,
+                        title = "动态壁纸",
+                        subtitle = "内置循环 · 自定义 mp4 · 推送视频",
+                        firstRequester = null,
+                        onClick = { onWallpaperPage(WallpaperPage.DYNAMIC) },
+                    )
+                }
+                Spacer(modifier = Modifier.height(18.dp))
+                TvText("播放器工具箱推送的图片会自动出现在静态壁纸页，推送的视频会自动出现在动态壁纸页（静对静、动对动）。", 18, alpha = 0.95f)
+                TvText("推送目录：静态 /sdcard/ZXYS/wallpapers/static/　动态 /sdcard/ZXYS/wallpapers/dynamic/", 17, alpha = 0.9f)
+            } else if (wallpaperPage == WallpaperPage.STATIC) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TvText("静态壁纸", 28, bold = true)
+                    Spacer(modifier = Modifier.width(18.dp))
+                    TvText("返回回到壁纸选择", 17, alpha = 0.92f)
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                TvText("原生 2340×1080 横版静态帧、内置静态横版（尺寸放大、非原生8K）、我的壁纸和推送图片都在这里选。自动轮播只轮换静态图片。", 18, alpha = 0.95f)
+                TvText("推送目录：/sdcard/ZXYS/wallpapers/static/（播放器工具箱把图片推到这里后会列在下面的「选择静态壁纸」里）", 17, alpha = 0.9f)
                 Spacer(modifier = Modifier.height(12.dp))
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(3),
+                    modifier = Modifier.fillMaxWidth().height((((staticTiles.size + 2) / 3) * 142).dp),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    itemsIndexed(staticTiles, key = { _, t -> t.title }) { tileIdx, tile ->
+                        DesktopSettingTile(
+                            tile = tile,
+                            smooth = smooth,
+                            firstRequester = if (tileIdx == 0) wallpaperStaticRequester else null,
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(14.dp))
+                TvText("选择静态壁纸", 22, bold = true)
+                if (pushedStaticFiles.isEmpty()) {
+                    TvText("还没有推送图片：用播放器工具箱上传图片后会显示在这里，也可以点上面「自定义静态壁纸」从相册/U盘选。", 17, alpha = 0.9f)
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                val staticBaseCount = frames.size + 1 + (if (hasCustom) 1 else 0)
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(4),
                     modifier = Modifier.fillMaxSize(),
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    items(frames.size + dynVideos.size + 1 + (if (hasCustom) 1 else 0) + (if (hasCustomVideo) 1 else 0)) { idx ->
+                    items(staticBaseCount + pushedStaticFiles.size) { idx ->
                         if (idx < frames.size) {
                             WallpaperThumb(
                                 title = "%02d %s".format(idx + 1, frames[idx].name),
@@ -2173,23 +2427,7 @@ private fun SettingsPopup(
                                     contentScale = ContentScale.Crop,
                                 )
                             }
-                        } else if (idx < frames.size + dynVideos.size) {
-                            val vi = idx - frames.size
-                            WallpaperThumb(
-                                title = "动态 · ${dynVideos[vi].name}",
-                                subtitle = "内置循环 · 1280×720",
-                                isSelected = selectedVideoIndex == vi,
-                                firstRequester = null,
-                                onClick = { onPickVideo(vi) },
-                            ) {
-                                Image(
-                                    painter = painterResource(dynVideos[vi].posterResId),
-                                    contentDescription = dynVideos[vi].name,
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentScale = ContentScale.Crop,
-                                )
-                            }
-                        } else if (idx == frames.size + dynVideos.size) {
+                        } else if (idx == frames.size) {
                             WallpaperThumb(
                                 title = "内置静态横版",
                                 subtitle = "尺寸放大 · 非原生8K",
@@ -2214,7 +2452,7 @@ private fun SettingsPopup(
                                     }
                                 }
                             }
-                        } else if (hasCustom && idx == frames.size + dynVideos.size + 1) {
+                        } else if (hasCustom && idx == frames.size + 1) {
                             WallpaperThumb(
                                 title = "我的壁纸",
                                 subtitle = "自定义 · 中心裁剪16:9",
@@ -2240,6 +2478,93 @@ private fun SettingsPopup(
                                 }
                             }
                         } else {
+                            val file = pushedStaticFiles.getOrNull(idx - staticBaseCount)
+                            if (file != null) {
+                                val bmp by produceState<Bitmap?>(null, file.absolutePath) {
+                                    value = withContext(Dispatchers.IO) { decodeSampledBitmapFromFile(file.absolutePath, 480) }
+                                }
+                                WallpaperThumb(
+                                    title = file.name,
+                                    subtitle = "推送 · 静态图片",
+                                    isSelected = isCustomSelected && pushedStaticCurrentName == file.name,
+                                    firstRequester = null,
+                                    onClick = { onPickPushedStatic(file) },
+                                ) {
+                                    val b = bmp
+                                    if (b != null) {
+                                        Image(
+                                            bitmap = b.asImageBitmap(),
+                                            contentDescription = file.name,
+                                            modifier = Modifier.fillMaxSize(),
+                                            contentScale = ContentScale.Crop,
+                                        )
+                                    } else {
+                                        Box(
+                                            modifier = Modifier.fillMaxSize().background(Color(0xFF475569)),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            TvText(file.name, 16, bold = true, maxLines = 1)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (wallpaperPage == WallpaperPage.DYNAMIC) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TvText("动态壁纸", 28, bold = true)
+                    Spacer(modifier = Modifier.width(18.dp))
+                    TvText("返回回到壁纸选择", 17, alpha = 0.92f)
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                TvText("流畅模式开着时，动态壁纸只显示海报、不播放视频；关掉流畅模式后才会循环播放。", 18, alpha = 0.95f)
+                TvText("推送目录：/sdcard/ZXYS/wallpapers/dynamic/（播放器工具箱把 mp4 推到这里后会列在下面的「选择动态壁纸」里）", 17, alpha = 0.9f)
+                Spacer(modifier = Modifier.height(12.dp))
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(3),
+                    modifier = Modifier.fillMaxWidth().height((((dynamicTiles.size + 2) / 3) * 142).dp),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    itemsIndexed(dynamicTiles, key = { _, t -> t.title }) { tileIdx, tile ->
+                        DesktopSettingTile(
+                            tile = tile,
+                            smooth = smooth,
+                            firstRequester = if (tileIdx == 0) wallpaperDynamicRequester else null,
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(14.dp))
+                TvText("选择动态壁纸", 22, bold = true)
+                if (pushedDynamicFiles.isEmpty()) {
+                    TvText("还没有推送视频：用播放器工具箱上传 mp4 后会显示在这里，也可以点上面「自定义动态壁纸」从本地/U盘选。", 17, alpha = 0.9f)
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                val dynBaseCount = dynVideos.size + (if (hasCustomVideo) 1 else 0)
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(4),
+                    modifier = Modifier.fillMaxSize(),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    items(dynBaseCount + pushedDynamicFiles.size) { idx ->
+                        if (idx < dynVideos.size) {
+                            WallpaperThumb(
+                                title = "动态 · ${dynVideos[idx].name}",
+                                subtitle = "内置循环 · 1280×720",
+                                isSelected = selectedVideoIndex == idx,
+                                firstRequester = null,
+                                onClick = { onPickVideo(idx) },
+                            ) {
+                                Image(
+                                    painter = painterResource(dynVideos[idx].posterResId),
+                                    contentDescription = dynVideos[idx].name,
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentScale = ContentScale.Crop,
+                                )
+                            }
+                        } else if (hasCustomVideo && idx == dynVideos.size) {
                             WallpaperThumb(
                                 title = "自定义动态壁纸",
                                 subtitle = customVideoName.ifBlank { "本地 mp4 · 循环播放" },
@@ -2260,7 +2585,46 @@ private fun SettingsPopup(
                                         modifier = Modifier.fillMaxSize().background(Color(0xFF475569)),
                                         contentAlignment = Alignment.Center,
                                     ) {
-                                        TvText("▶ 视频", 18, bold = true)
+                                        TvText("视频", 18, bold = true)
+                                    }
+                                }
+                            }
+                        } else {
+                            val file = pushedDynamicFiles.getOrNull(idx - dynBaseCount)
+                            if (file != null) {
+                                val bmp by produceState<Bitmap?>(null, file.absolutePath) {
+                                    value = withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            val r = MediaMetadataRetriever()
+                                            r.setDataSource(context, Uri.fromFile(file))
+                                            val b = r.getFrameAtTime(0)
+                                            r.release()
+                                            b?.let { Bitmap.createScaledBitmap(it, 480, 270, true) }
+                                        }.getOrNull()
+                                    }
+                                }
+                                WallpaperThumb(
+                                    title = file.name,
+                                    subtitle = "推送 · mp4循环",
+                                    isSelected = isCustomVideoSelected && customVideoUriStr == Uri.fromFile(file).toString(),
+                                    firstRequester = null,
+                                    onClick = { onPickPushedDynamic(file) },
+                                ) {
+                                    val b = bmp
+                                    if (b != null) {
+                                        Image(
+                                            bitmap = b.asImageBitmap(),
+                                            contentDescription = file.name,
+                                            modifier = Modifier.fillMaxSize(),
+                                            contentScale = ContentScale.Crop,
+                                        )
+                                    } else {
+                                        Box(
+                                            modifier = Modifier.fillMaxSize().background(Color(0xFF475569)),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            TvText("视频", 18, bold = true)
+                                        }
                                     }
                                 }
                             }
@@ -2271,7 +2635,7 @@ private fun SettingsPopup(
                 TvText("首页图标管理（最多 5 个）", 24, bold = true)
                 TvText(
                     "聚焦一个图标按菜单键：上移 / 下移 / 移除 / 打开。确定键直接打开应用。返回回到桌面设置。",
-                    17, alpha = 0.85f,
+                    17, alpha = 0.95f,
                 )
                 Spacer(modifier = Modifier.height(12.dp))
                 if (manageApps.isEmpty()) {
@@ -2293,8 +2657,8 @@ private fun SettingsPopup(
             } else {
                 if (category == SettingsCategory.DESKTOP) {
                     TvText(
-                        "壁纸为原生 2340×1080 静态帧 + 自定义壁纸 + 内置/自定义动态视频；内置静态继续标尺寸放大、非原生8K。流畅模式开着时动态只显示海报。",
-                        17, alpha = 0.85f,
+                        "壁纸在上面的「壁纸」入口里分静态和动态选；流畅模式开着时动态只显示海报。",
+                        17, alpha = 0.95f,
                     )
                     Spacer(modifier = Modifier.height(10.dp))
                     LazyVerticalGrid(
@@ -2321,7 +2685,7 @@ private fun SettingsPopup(
                     if (list.isEmpty()) {
                         TvText("这个分类里没有可启动的应用", 22)
                     } else {
-                        TvText("聚焦应用按菜单键：打开 / 固定到首页 / 应用信息 / 卸载（清缓存请在应用信息页里操作）", 17, alpha = 0.85f)
+                        TvText("聚焦应用按菜单键：打开 / 固定到首页 / 应用信息 / 卸载（清缓存请在应用信息页里操作）", 17, alpha = 0.95f)
                         Spacer(modifier = Modifier.height(10.dp))
                         LazyVerticalGrid(
                             columns = GridCells.Fixed(5),
@@ -2370,6 +2734,242 @@ private fun SettingsTab(
     }
 }
 
+
+/** Unified lightweight line icons for settings tiles (v0.1.5): one stroke style,
+ * one color, drawn with Canvas so old boxes stay light. */
+@Composable
+private fun TileGlyphIcon(glyph: TileGlyph, modifier: Modifier = Modifier, tint: Color = Color.White) {
+    Canvas(modifier = modifier) {
+        val c = center
+        val r = size.minDimension / 2f
+        val w = (r * 0.17f).coerceAtLeast(2f)
+        fun frame(inset: Float, rad: Float) {
+            drawRoundRect(
+                tint, Offset(c.x - r * inset, c.y - r * inset * 0.82f),
+                Size(r * inset * 2, r * inset * 1.64f),
+                CornerRadius(rad, rad), style = Stroke(w),
+            )
+        }
+        fun mountain(baseY: Float, halfW: Float, h: Float) {
+            val path = Path().apply {
+                moveTo(c.x - halfW, baseY)
+                lineTo(c.x - halfW * 0.28f, baseY - h)
+                lineTo(c.x + halfW * 0.18f, baseY - h * 0.45f)
+                lineTo(c.x + halfW * 0.52f, baseY - h * 0.8f)
+                lineTo(c.x + halfW, baseY)
+            }
+            drawPath(path, tint, style = Stroke(w))
+        }
+        fun playTri(cx: Float, cy: Float, rad: Float) {
+            val path = Path().apply {
+                moveTo(cx - rad * 0.55f, cy - rad * 0.72f)
+                lineTo(cx - rad * 0.55f, cy + rad * 0.72f)
+                lineTo(cx + rad * 0.85f, cy)
+                close()
+            }
+            drawPath(path, tint)
+        }
+        when (glyph) {
+            TileGlyph.WALLPAPER -> {
+                frame(0.74f, r * 0.16f)
+                drawCircle(tint, r * 0.14f, Offset(c.x + r * 0.38f, c.y - r * 0.32f))
+                mountain(c.y + r * 0.52f, r * 0.58f, r * 0.55f)
+            }
+            TileGlyph.IMAGE -> {
+                frame(0.74f, r * 0.16f)
+                mountain(c.y + r * 0.52f, r * 0.58f, r * 0.5f)
+                drawLine(tint, Offset(c.x - r * 0.52f, c.y - r * 0.38f), Offset(c.x - r * 0.24f, c.y - r * 0.38f), w)
+                drawLine(tint, Offset(c.x - r * 0.38f, c.y - r * 0.52f), Offset(c.x - r * 0.38f, c.y - r * 0.24f), w)
+            }
+            TileGlyph.VIDEO, TileGlyph.PLAY -> {
+                frame(0.74f, r * 0.16f)
+                playTri(c.x, c.y, r * 0.52f)
+            }
+            TileGlyph.TRASH -> {
+                drawLine(tint, Offset(c.x - r * 0.62f, c.y - r * 0.52f), Offset(c.x + r * 0.62f, c.y - r * 0.52f), w)
+                drawLine(tint, Offset(c.x - r * 0.22f, c.y - r * 0.52f), Offset(c.x - r * 0.22f, c.y - r * 0.7f), w)
+                drawLine(tint, Offset(c.x + r * 0.22f, c.y - r * 0.52f), Offset(c.x + r * 0.22f, c.y - r * 0.7f), w)
+                val path = Path().apply {
+                    moveTo(c.x - r * 0.46f, c.y - r * 0.38f)
+                    lineTo(c.x - r * 0.34f, c.y + r * 0.62f)
+                    lineTo(c.x + r * 0.34f, c.y + r * 0.62f)
+                    lineTo(c.x + r * 0.46f, c.y - r * 0.38f)
+                }
+                drawPath(path, tint, style = Stroke(w))
+                drawLine(tint, Offset(c.x - r * 0.14f, c.y - r * 0.18f), Offset(c.x - r * 0.14f, c.y + r * 0.42f), w)
+                drawLine(tint, Offset(c.x + r * 0.14f, c.y - r * 0.18f), Offset(c.x + r * 0.14f, c.y + r * 0.42f), w)
+            }
+            TileGlyph.PREV -> {
+                val path = Path().apply {
+                    moveTo(c.x + r * 0.36f, c.y - r * 0.56f)
+                    lineTo(c.x - r * 0.3f, c.y)
+                    lineTo(c.x + r * 0.36f, c.y + r * 0.56f)
+                }
+                drawPath(path, tint, style = Stroke(w))
+            }
+            TileGlyph.NEXT -> {
+                val path = Path().apply {
+                    moveTo(c.x - r * 0.36f, c.y - r * 0.56f)
+                    lineTo(c.x + r * 0.3f, c.y)
+                    lineTo(c.x - r * 0.36f, c.y + r * 0.56f)
+                }
+                drawPath(path, tint, style = Stroke(w))
+            }
+            TileGlyph.LOOP, TileGlyph.REFRESH -> {
+                drawArc(
+                    tint, -40f, 260f, false,
+                    topLeft = Offset(c.x - r * 0.62f, c.y - r * 0.62f),
+                    size = Size(r * 1.24f, r * 1.24f),
+                    style = Stroke(w),
+                )
+                playTri(c.x + r * 0.52f, c.y - r * 0.5f, r * 0.3f)
+            }
+            TileGlyph.HOME -> {
+                val path = Path().apply {
+                    moveTo(c.x - r * 0.62f, c.y)
+                    lineTo(c.x, c.y - r * 0.62f)
+                    lineTo(c.x + r * 0.62f, c.y)
+                    moveTo(c.x - r * 0.44f, c.y - r * 0.14f)
+                    lineTo(c.x - r * 0.44f, c.y + r * 0.56f)
+                    lineTo(c.x + r * 0.44f, c.y + r * 0.56f)
+                    lineTo(c.x + r * 0.44f, c.y - r * 0.14f)
+                }
+                drawPath(path, tint, style = Stroke(w))
+            }
+            TileGlyph.MOON -> {
+                drawArc(
+                    tint, 55f, 250f, false,
+                    topLeft = Offset(c.x - r * 0.62f, c.y - r * 0.62f),
+                    size = Size(r * 1.24f, r * 1.24f),
+                    style = Stroke(w),
+                )
+                drawArc(
+                    tint, -115f, 180f, false,
+                    topLeft = Offset(c.x - r * 0.2f, c.y - r * 0.5f),
+                    size = Size(r * 1.0f, r * 1.0f),
+                    style = Stroke(w),
+                )
+            }
+            TileGlyph.SUN -> {
+                drawCircle(tint, r * 0.34f, c, style = Stroke(w))
+                for (i in 0 until 8) {
+                    withTransform({ rotate(degrees = i * 45f, pivot = c) }) {
+                        drawLine(tint, Offset(c.x, c.y - r * 0.52f), Offset(c.x, c.y - r * 0.74f), w)
+                    }
+                }
+            }
+            TileGlyph.GAUGE -> {
+                drawArc(
+                    tint, 180f, 180f, false,
+                    topLeft = Offset(c.x - r * 0.68f, c.y - r * 0.68f),
+                    size = Size(r * 1.36f, r * 1.36f),
+                    style = Stroke(w),
+                )
+                drawLine(tint, c, Offset(c.x + r * 0.42f, c.y - r * 0.42f), w)
+                drawCircle(tint, r * 0.12f, c)
+                drawLine(tint, Offset(c.x - r * 0.68f, c.y + r * 0.34f), Offset(c.x + r * 0.68f, c.y + r * 0.34f), w)
+            }
+            TileGlyph.FREEZE -> {
+                for (i in 0 until 3) {
+                    withTransform({ rotate(degrees = i * 60f, pivot = c) }) {
+                        drawLine(tint, Offset(c.x - r * 0.68f, c.y), Offset(c.x + r * 0.68f, c.y), w)
+                    }
+                }
+                drawCircle(tint, r * 0.13f, c)
+            }
+            TileGlyph.UNFREEZE -> {
+                val path = Path().apply {
+                    moveTo(c.x, c.y - r * 0.78f)
+                    quadraticBezierTo(c.x + r * 0.58f, c.y - r * 0.02f, c.x + r * 0.42f, c.y + r * 0.42f)
+                    quadraticBezierTo(c.x + r * 0.24f, c.y + r * 0.76f, c.x, c.y + r * 0.76f)
+                    quadraticBezierTo(c.x - r * 0.24f, c.y + r * 0.76f, c.x - r * 0.42f, c.y + r * 0.42f)
+                    quadraticBezierTo(c.x - r * 0.58f, c.y - r * 0.02f, c.x, c.y - r * 0.78f)
+                    close()
+                }
+                drawPath(path, tint, style = Stroke(w))
+            }
+            TileGlyph.RESTORE -> {
+                drawArc(
+                    tint, 60f, 230f, false,
+                    topLeft = Offset(c.x - r * 0.6f, c.y - r * 0.6f),
+                    size = Size(r * 1.2f, r * 1.2f),
+                    style = Stroke(w),
+                )
+                val path = Path().apply {
+                    moveTo(c.x - r * 0.72f, c.y - r * 0.5f)
+                    lineTo(c.x - r * 0.18f, c.y - r * 0.62f)
+                    lineTo(c.x - r * 0.42f, c.y - r * 0.06f)
+                    close()
+                }
+                drawPath(path, tint)
+            }
+            TileGlyph.DEFAULT_HOME -> {
+                val path = Path().apply {
+                    moveTo(c.x - r * 0.62f, c.y - r * 0.1f)
+                    lineTo(c.x, c.y - r * 0.68f)
+                    lineTo(c.x + r * 0.62f, c.y - r * 0.1f)
+                    moveTo(c.x - r * 0.44f, c.y - r * 0.24f)
+                    lineTo(c.x - r * 0.44f, c.y + r * 0.58f)
+                    lineTo(c.x + r * 0.44f, c.y + r * 0.58f)
+                    lineTo(c.x + r * 0.44f, c.y - r * 0.24f)
+                }
+                drawPath(path, tint, style = Stroke(w))
+                val check = Path().apply {
+                    moveTo(c.x - r * 0.26f, c.y + r * 0.18f)
+                    lineTo(c.x - r * 0.08f, c.y + r * 0.36f)
+                    lineTo(c.x + r * 0.3f, c.y - r * 0.08f)
+                }
+                drawPath(check, tint, style = Stroke(w))
+            }
+        }
+    }
+}
+
+@Composable
+private fun RowScope.WallpaperHubCard(
+    icon: TileGlyph,
+    title: String,
+    subtitle: String,
+    firstRequester: FocusRequester?,
+    onClick: () -> Unit,
+) {
+    var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(24.dp)
+    Column(
+        modifier = Modifier
+            .weight(1f)
+            .height(196.dp)
+            .then(if (firstRequester != null) Modifier.focusRequester(firstRequester) else Modifier)
+            .onFocusChanged { focused = it.isFocused }
+            .clip(shape)
+            .background(if (focused) PanelGrayTileFocused else PanelGrayTile)
+            .border(
+                if (focused) 4.dp else 1.5.dp,
+                if (focused) PurpleFocus else Color.White.copy(alpha = 0.25f),
+                shape,
+            )
+            .clickable { onClick() }
+            .padding(24.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(84.dp)
+                .clip(RoundedCornerShape(24.dp))
+                .background(Color(0xFF39445A))
+                .border(1.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(24.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            TileGlyphIcon(icon, Modifier.size(52.dp))
+        }
+        Spacer(modifier = Modifier.height(16.dp))
+        TvText(title, 32, bold = true)
+        Spacer(modifier = Modifier.height(6.dp))
+        TvText(subtitle, 20, alpha = 0.95f, align = TextAlign.Center)
+    }
+}
+
 @Composable
 private fun DesktopSettingTile(
     tile: DesktopTile,
@@ -2398,11 +2998,12 @@ private fun DesktopSettingTile(
         Box(
             modifier = Modifier
                 .size(58.dp)
-                .clip(RoundedCornerShape(16.dp))
-                .background(tile.color),
+                .clip(RoundedCornerShape(18.dp))
+                .background(Color(0xFF39445A))
+                .border(1.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(18.dp)),
             contentAlignment = Alignment.Center,
         ) {
-            TvText(tile.mark, 27, bold = true)
+            TileGlyphIcon(tile.icon, Modifier.size(36.dp))
         }
         Spacer(modifier = Modifier.width(16.dp))
         Column(modifier = Modifier.weight(1f)) {
@@ -2519,6 +3120,6 @@ private fun WallpaperThumb(
         }
         Spacer(modifier = Modifier.height(6.dp))
         TvText(title, 18, bold = focused || isSelected, maxLines = 1)
-        TvText(subtitle, 15, alpha = 0.8f, maxLines = 1)
+        TvText(subtitle, 15, alpha = 0.92f, maxLines = 1)
     }
 }

@@ -173,3 +173,35 @@ object PlayerShell {
         return false
     }
 }
+
+/**
+ * Opens the separately installed desktop-freeze helper (com.zxys.homeowner).
+ * This desktop is only the host/entry: it never freezes anything itself, and
+ * com.zxys.tvdesktop is never a freeze target. The helper stays the device
+ * owner (activated from a computer via `dpm set-device-owner`), so the actual
+ * freeze/unfreeze runs there under its original package and signature; the
+ * "action" extra presets the helper to the requested ad operation.
+ */
+object FreezeAdvert {
+
+    private const val PKG = "com.zxys.homeowner"
+    private const val CLS = "com.zxys.homeowner.MainActivity"
+
+    fun open(context: Context, action: String?): Boolean {
+        return try {
+            val intent = Intent(Intent.ACTION_MAIN).apply {
+                component = ComponentName(PKG, CLS)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (action != null) putExtra("action", action)
+            }
+            if (intent.resolveActivity(context.packageManager) != null) {
+                context.startActivity(intent)
+                true
+            } else {
+                false
+            }
+        } catch (t: Throwable) {
+            false
+        }
+    }
+}
