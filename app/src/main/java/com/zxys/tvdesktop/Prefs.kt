@@ -3,7 +3,7 @@ package com.zxys.tvdesktop
 import android.content.Context
 import android.content.SharedPreferences
 
-/** Persisted desktop settings. v0.1.3: static wallpapers plus two built-in dynamic video wallpapers; default stays the first static frame. */
+/** Persisted desktop settings. v0.1.7: static wallpapers plus three built-in dynamic video wallpapers; default stays the first static frame. */
 class Prefs(context: Context) {
     private val sp: SharedPreferences =
         context.applicationContext.getSharedPreferences("tv_desktop", Context.MODE_PRIVATE)
@@ -57,10 +57,10 @@ class Prefs(context: Context) {
         get() = sp.getString(KEY_CUSTOM_VIDEO_NAME, "") ?: ""
         set(v) { sp.edit().putString(KEY_CUSTOM_VIDEO_NAME, v).apply() }
 
-    /** Which built-in dynamic video wallpaper is selected (0 = fireplace, 1 = sled). */
+    /** Which built-in dynamic video wallpaper is selected (0 = abi frog river, 1 = azure beach, 2 = treehouse). */
     var videoIndex: Int
-        get() = sp.getInt(KEY_VIDEO_INDEX, 0).coerceIn(0, 1)
-        set(v) { sp.edit().putInt(KEY_VIDEO_INDEX, v.coerceIn(0, 1)).apply() }
+        get() = sp.getInt(KEY_VIDEO_INDEX, 0).coerceIn(0, 2)
+        set(v) { sp.edit().putInt(KEY_VIDEO_INDEX, v.coerceIn(0, 2)).apply() }
 
     /** Home-icon customization: pinned keys "package/class", comma-joined, order matters. */
     var homeCustomized: Boolean

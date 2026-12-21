@@ -9,6 +9,9 @@
     <!-- Real weather (opt-in in Settings): coarse/network location + forecast fetch. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <!-- Read wallpapers pushed to /sdcard/ZXYS/wallpapers/ by the player toolbox.
+         Runtime-requested on Android 6+ only when a wallpaper page opens (v0.1.7). -->
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <!-- Package visibility for real installed-app scanning (Android 11+). -->

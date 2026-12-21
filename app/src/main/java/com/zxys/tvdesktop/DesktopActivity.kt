@@ -138,12 +138,17 @@ private val frames = listOf(
 
 private data class DynVideo(val name: String, val resId: Int, val posterResId: Int)
 
-// Built-in dynamic wallpapers (v0.1.3): original generated 10s seamless loops,
-// 1280x720 H.264 Main, silent. Poster is the still used by thumbnails,
-// by smooth mode (dynamic off) and as fallback if video playback fails.
+// Built-in dynamic wallpapers (v0.1.7 replaces the v0.1.3 pair): three
+// user-supplied 1080p loops re-encoded as 12s seamless 1280x720 H.264 Main,
+// 24fps constant, silent, ~1.9Mbps cap so old boxes decode them smoothly.
+// The last second cross-dissolves back to the segment's first frame (which
+// is then held for the final frames), so the last frame equals the first
+// and looping does not jump or flash. Poster is the still used by
+// thumbnails, by smooth mode (dynamic off) and as video-fail fallback.
 private val dynVideos = listOf(
-    DynVideo("壁炉边睡着的小猫小狗", R.raw.dyn_fireplace, R.drawable.dyn_fireplace_poster),
-    DynVideo("雪地小雪橇", R.raw.dyn_sled, R.drawable.dyn_sled_poster),
+    DynVideo("河面漂漂小青蛙", R.raw.dyn_abi, R.drawable.dyn_abi_poster),
+    DynVideo("海边蓝调时刻", R.raw.dyn_azure, R.drawable.dyn_azure_poster),
+    DynVideo("夏日树屋午后", R.raw.dyn_treehouse, R.drawable.dyn_treehouse_poster),
 )
 
 private val PurpleFocus = Color(0xFFA78BFA)
@@ -343,23 +348,51 @@ private fun saveCustomWallpaper(context: Context, uri: Uri): Boolean {
 }
 
 
+private data class PushScan(val files: List<File>, val error: String?)
+
+/** True when this app may read the shared storage dirs (install-time grant below API 23). */
+private fun hasStorageReadPermission(context: Context): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+    return ContextCompat.checkSelfPermission(
+        context, Manifest.permission.READ_EXTERNAL_STORAGE,
+    ) == PackageManager.PERMISSION_GRANTED
+}
+
 /**
  * Lists wallpapers pushed by the player toolbox into the shared convention
- * directories (/sdcard/ZXYS/wallpapers/static|dynamic). Best-effort only:
- * any failure (dir missing, no read access on newer Android) yields an
- * empty list and the pickers stay the way to add custom wallpapers.
+ * directories (/sdcard/ZXYS/wallpapers/static|dynamic). A genuinely missing
+ * folder is "no pushed wallpapers yet" (no error); a folder that exists but
+ * cannot be read (no storage permission, unreadable dir, scan failure)
+ * returns a concrete error so the wallpaper page can say why the list is
+ * empty instead of silently pretending nothing was pushed.
  */
-private fun scanPushWallpapers(context: Context, subdir: String, exts: Set<String>): List<File> {
+private fun scanPushWallpapers(context: Context, subdir: String, exts: Set<String>): PushScan {
+    val kindLabel = if (subdir == "static") "静态图片" else "视频"
     return try {
         val roots = listOfNotNull(
             runCatching { Environment.getExternalStorageDirectory() }.getOrNull(),
             File("/sdcard"),
-        )
+        ).distinctBy { it.absolutePath }
         val seen = mutableSetOf<String>()
         val out = mutableListOf<File>()
+        var sawDir = false
+        var readError: String? = null
         for (root in roots) {
             val dir = File(root, "ZXYS/wallpapers/$subdir")
-            val files = try { dir.listFiles() } catch (t: Throwable) { null } ?: continue
+            if (!dir.exists()) continue
+            sawDir = true
+            val files = try {
+                dir.listFiles()
+            } catch (t: Throwable) {
+                readError = "读不到推送文件夹 ${dir.absolutePath}：${t.message ?: t.javaClass.simpleName}"
+                null
+            }
+            if (files == null) {
+                if (readError == null) {
+                    readError = "读不到推送文件夹 ${dir.absolutePath}（权限不足或文件夹不可读）"
+                }
+                continue
+            }
             for (f in files.sortedBy { it.name.lowercase() }) {
                 try {
                     if (!f.isFile) continue
@@ -372,9 +405,17 @@ private fun scanPushWallpapers(context: Context, subdir: String, exts: Set<Strin
             }
             if (out.size >= 24) break
         }
-        out
+        val error = when {
+            out.isNotEmpty() -> null
+            !sawDir -> null
+            !hasStorageReadPermission(context) ->
+                "未获得存储读取权限，读不到 /sdcard/ZXYS/wallpapers/$subdir，请在弹出的授权里允许后再进这一页"
+            readError != null -> readError
+            else -> "/sdcard/ZXYS/wallpapers/$subdir 里没有可用的$kindLabel 文件"
+        }
+        PushScan(out, error)
     } catch (t: Throwable) {
-        emptyList()
+        PushScan(emptyList(), "扫描推送文件夹失败：${t.message ?: t.javaClass.simpleName}")
     }
 }
 
@@ -587,6 +628,9 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
     val wallpaperStaticFr = remember { FocusRequester() }
     val wallpaperDynamicFr = remember { FocusRequester() }
     var pushedStaticCurrentName by remember { mutableStateOf("") }
+    var pushedStaticScanError by remember { mutableStateOf<String?>(null) }
+    var pushedDynamicScanError by remember { mutableStateOf<String?>(null) }
+    var storageRescan by remember { mutableIntStateOf(0) }
     var hasOpenedSettings by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     var panelMessage by remember { mutableStateOf<String?>(null) }
@@ -614,20 +658,36 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
     var promptFocused by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     // Wallpapers pushed by the player toolbox (static to static dir, dynamic to dynamic dir).
-    val pushedStaticFiles by produceState<List<File>>(emptyList(), showSettings, wallpaperPage) {
-        value = if (showSettings && wallpaperPage == WallpaperPage.STATIC) {
-            withContext(Dispatchers.IO) { scanPushWallpapers(context, "static", setOf("jpg", "jpeg", "png", "webp", "bmp")) }
-        } else emptyList()
+    val pushedStaticFiles by produceState<List<File>>(emptyList(), showSettings, wallpaperPage, storageRescan) {
+        if (showSettings && wallpaperPage == WallpaperPage.STATIC) {
+            val scan = withContext(Dispatchers.IO) {
+                scanPushWallpapers(context, "static", setOf("jpg", "jpeg", "png", "webp", "bmp"))
+            }
+            pushedStaticScanError = scan.error
+            value = scan.files
+        } else {
+            pushedStaticScanError = null
+            value = emptyList()
+        }
     }
-    val pushedDynamicFiles by produceState<List<File>>(emptyList(), showSettings, wallpaperPage) {
-        value = if (showSettings && wallpaperPage == WallpaperPage.DYNAMIC) {
-            withContext(Dispatchers.IO) { scanPushWallpapers(context, "dynamic", setOf("mp4")) }
-        } else emptyList()
+    val pushedDynamicFiles by produceState<List<File>>(emptyList(), showSettings, wallpaperPage, storageRescan) {
+        if (showSettings && wallpaperPage == WallpaperPage.DYNAMIC) {
+            val scan = withContext(Dispatchers.IO) {
+                scanPushWallpapers(context, "dynamic", setOf("mp4"))
+            }
+            pushedDynamicScanError = scan.error
+            value = scan.files
+        } else {
+            pushedDynamicScanError = null
+            value = emptyList()
+        }
     }
 
     fun appKeyOf(app: TvApp): String = "${app.packageName}/${app.className}"
     fun hasLocationPerm(): Boolean =
         ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+    fun hasStoragePerm(): Boolean = hasStorageReadPermission(context)
 
     fun fetchWeatherNow() {
         if (weatherBusy) return
@@ -657,6 +717,17 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
             weatherEnabled = false
             prefs.weatherEnabled = false
             panelMessage = "未获得定位权限，已退回示意天气"
+        }
+    }
+
+    // Pushed wallpapers live in shared storage: on Android 6+ the desktop
+    // needs runtime read permission to list them (v0.1.7). Requested only
+    // when a wallpaper sub-page is opened; the grant bumps storageRescan
+    // so the already-open page re-lists immediately.
+    val storagePermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        storageRescan++
+        if (!granted) {
+            panelMessage = "未获得存储读取权限，推送到电视的壁纸列不出来；自定义壁纸仍可从相册/U盘选"
         }
     }
 
@@ -1035,6 +1106,9 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                 runCatching { wallpaperHubFr.requestFocus() }
             }
             WallpaperPage.STATIC -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !hasStoragePerm()) {
+                    storagePermLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
+                }
                 val pushedPos = if (pushedStaticCurrentName.isNotBlank()) {
                     pushedStaticFiles.indexOfFirst { it.name == pushedStaticCurrentName }
                 } else -1
@@ -1048,6 +1122,9 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                 runCatching { wallpaperStaticFr.requestFocus() }
             }
             WallpaperPage.DYNAMIC -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !hasStoragePerm()) {
+                    storagePermLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
+                }
                 val pushedPos = if (kind == Prefs.BgKind.CUSTOM_VIDEO && customVideoUriStr != null) {
                     pushedDynamicFiles.indexOfFirst { Uri.fromFile(it).toString() == customVideoUriStr }
                 } else -1
@@ -1733,6 +1810,8 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                 pushedStaticFiles = pushedStaticFiles,
                 pushedDynamicFiles = pushedDynamicFiles,
                 pushedStaticCurrentName = pushedStaticCurrentName,
+                pushedStaticScanError = pushedStaticScanError,
+                pushedDynamicScanError = pushedDynamicScanError,
                 thirdPartyApps = thirdPartyApps,
                 systemApps = systemApps,
                 allApps = apps,
@@ -2601,6 +2680,8 @@ private fun SettingsPopup(
     pushedStaticFiles: List<File>,
     pushedDynamicFiles: List<File>,
     pushedStaticCurrentName: String,
+    pushedStaticScanError: String?,
+    pushedDynamicScanError: String?,
     thirdPartyApps: List<TvApp>,
     systemApps: List<TvApp>,
     allApps: List<TvApp>,
@@ -2945,7 +3026,11 @@ private fun SettingsPopup(
                 Spacer(modifier = Modifier.height(14.dp))
                 TvText("选择静态壁纸", 22, bold = true)
                 if (pushedStaticFiles.isEmpty()) {
-                    TvText("还没有推送图片：用播放器工具箱上传图片后会显示在这里，也可以点上面「自定义静态壁纸」从相册/U盘选。", 17, alpha = 0.9f)
+                    if (pushedStaticScanError != null) {
+                        TvText(pushedStaticScanError!!, 17, bold = true, color = Color(0xFFFFB4A2))
+                    } else {
+                        TvText("还没有推送图片：用播放器工具箱上传图片后会显示在这里，也可以点上面「自定义静态壁纸」从相册/U盘选。", 17, alpha = 0.9f)
+                    }
                 }
                 Spacer(modifier = Modifier.height(10.dp))
                 val staticBaseCount = frames.size + 1 + (if (hasCustom) 1 else 0)
@@ -3148,7 +3233,11 @@ private fun SettingsPopup(
                 Spacer(modifier = Modifier.height(14.dp))
                 TvText("选择动态壁纸", 22, bold = true)
                 if (pushedDynamicFiles.isEmpty()) {
-                    TvText("还没有推送视频：用播放器工具箱上传 mp4 后会显示在这里，也可以点上面「自定义动态壁纸」从本地/U盘选。", 17, alpha = 0.9f)
+                    if (pushedDynamicScanError != null) {
+                        TvText(pushedDynamicScanError!!, 17, bold = true, color = Color(0xFFFFB4A2))
+                    } else {
+                        TvText("还没有推送视频：用播放器工具箱上传 mp4 后会显示在这里，也可以点上面「自定义动态壁纸」从本地/U盘选。", 17, alpha = 0.9f)
+                    }
                 }
                 Spacer(modifier = Modifier.height(10.dp))
                 val dynBaseCount = dynVideos.size + (if (hasCustomVideo) 1 else 0)
