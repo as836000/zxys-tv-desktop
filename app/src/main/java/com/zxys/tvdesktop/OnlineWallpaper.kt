@@ -200,10 +200,42 @@ object OnlineWallpaperStore {
     fun dynamicCacheDir(context: Context): File =
         File(context.filesDir, "online_dynamic").apply { mkdirs() }
 
-    fun isDynamicCached(context: Context, name: String): Boolean =
-        File(dynamicCacheDir(context), name).let { it.exists() && it.length() > 0 }
+    fun dynamicCachedFile(context: Context, name: String): File =
+        File(dynamicCacheDir(context), name)
 
-    /** Online dynamic list from the same manifest (R2 first). */
+    fun isDynamicCached(context: Context, name: String): Boolean =
+        dynamicCachedFile(context, name).let { it.exists() && it.length() > 0 }
+
+    /** Online dynamic poster: disk-cached, R2 first. */
+    fun loadDynamicPoster(context: Context, item: OnlineDynamic): Bitmap? {
+        if (item.poster.isBlank()) return null
+        val f = File(thumbDir(context), item.poster)
+        if (f.exists() && f.length() > 0) {
+            BitmapFactory.decodeFile(f.absolutePath)?.let { return it }
+        }
+        val bytes = runCatching { httpGetBytes("$R2/dynamic/${item.poster}") }
+            .getOrElse {
+                runCatching {
+                    httpGetBytes("https://cdn.jsdelivr.net/gh/as836000/zxys-wallpapers@main/dynamic/${item.poster}")
+                }.getOrNull()
+            } ?: return null
+        runCatching { f.writeBytes(bytes) }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+    }
+
+    private fun dynamicManifestFile(context: Context): File =
+        File(context.filesDir, "online_dynamic_manifest.json")
+
+    private fun parseDynamicManifest(json: String): List<OnlineDynamic> {
+        val arr = JSONObject(json).getJSONArray("dynamic")
+        return List(arr.length()) { i ->
+            val o = arr.getJSONObject(i)
+            OnlineDynamic(o.getString("name"), o.optString("title", o.getString("name")),
+                o.optString("poster"), o.optLong("size"), o.optString("name4k"), o.optLong("size4k"))
+        }
+    }
+
+    /** Online dynamic list from the same manifest (R2 first, disk cache fallback). */
     fun fetchDynamicList(context: Context): List<OnlineDynamic> {
         for (url in listOf(
             "$R2/manifest.json",
@@ -211,16 +243,18 @@ object OnlineWallpaperStore {
             "https://gh-proxy.com/https://raw.githubusercontent.com/as836000/zxys-wallpapers/main/manifest.json",
         )) {
             runCatching {
-                val arr = JSONObject(httpGetText(url)).getJSONArray("dynamic")
-                val items = List(arr.length()) { i ->
-                    val o = arr.getJSONObject(i)
-                    OnlineDynamic(o.getString("name"), o.optString("title", o.getString("name")),
-                        o.optString("poster"), o.optLong("size"), o.optString("name4k"), o.optLong("size4k"))
+                val body = httpGetText(url)
+                val items = parseDynamicManifest(body)
+                if (items.isNotEmpty()) {
+                    runCatching { dynamicManifestFile(context).writeText(body) }
+                    return items
                 }
-                if (items.isNotEmpty()) return items
             }
         }
-        return emptyList()
+        // Network down: last good list from disk beats an empty page.
+        return runCatching {
+            parseDynamicManifest(dynamicManifestFile(context).readText())
+        }.getOrDefault(emptyList())
     }
 
     /** Downloads an online dynamic loop into the cache (R2 first). */

@@ -35,6 +35,7 @@ class LoopVideoView(context: Context) : SurfaceView(context), SurfaceHolder.Call
     private var surfaceReady = false
     private var wantPlaying = false
     private var relayOk = true
+    private var retriedPlain = false
     private var released = false
     private val handler = Handler(Looper.getMainLooper())
     private var loopWatch: Runnable? = null
@@ -90,8 +91,9 @@ class LoopVideoView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         releasePlayer(current); current = null
         releasePlayer(next); next = null
         relayOk = true
+        retriedPlain = false
         val uri = sourceUri ?: return
-        val mp = newPlayer(uri) ?: run { onError?.invoke(); return }
+        val mp = newPlayer(uri, isNext = false) ?: run { onError?.invoke(); return }
         current = mp
         mp.setOnPreparedListener { prepared ->
             if (released || prepared !== current) return@setOnPreparedListener
@@ -99,12 +101,23 @@ class LoopVideoView(context: Context) : SurfaceView(context), SurfaceHolder.Call
             prepareNext()
             startLoopWatch()
         }
-        runCatching { mp.prepareAsync() }.onFailure { onError?.invoke() }
+        runCatching { mp.prepareAsync() }.onFailure { onCurrentError() }
     }
 
-    private fun newPlayer(uri: Uri): MediaPlayer? = runCatching {
+    private fun newPlayer(uri: Uri, isNext: Boolean): MediaPlayer? = runCatching {
         MediaPlayer().apply {
-            setDataSource(context, uri)
+            // android.resource raw files: open by fd with offset/length,
+            // the Uri route fails on some firmware/emulators.
+            val resId = if (uri.scheme == "android.resource") {
+                uri.lastPathSegment?.toIntOrNull()
+            } else null
+            if (resId != null) {
+                context.resources.openRawResourceFd(resId).use { afd ->
+                    setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+                }
+            } else {
+                setDataSource(context, uri)
+            }
             setSurface(holder.surface)
             setVolume(0f, 0f)
             runCatching {
@@ -117,7 +130,11 @@ class LoopVideoView(context: Context) : SurfaceView(context), SurfaceHolder.Call
                 false
             }
             setOnErrorListener { _, _, _ ->
-                if (!released) onError?.invoke()
+                if (!released) {
+                    // The relay (next) player failing must never kill the
+                    // wallpaper: drop the relay, loop plainly instead.
+                    if (isNext) onNextError() else onCurrentError()
+                }
                 true
             }
             setOnCompletionListener { done -> onPlayerCompleted(done) }
@@ -129,7 +146,7 @@ class LoopVideoView(context: Context) : SurfaceView(context), SurfaceHolder.Call
         val uri = sourceUri ?: return
         val cur = current ?: return
         if (!relayOk || next != null) return
-        val nxt = newPlayer(uri) ?: run { relayOk = false; return }
+        val nxt = newPlayer(uri, isNext = true) ?: run { relayOk = false; return }
         next = nxt
         nxt.setOnPreparedListener { prepared ->
             if (released || prepared !== next) return@setOnPreparedListener
@@ -149,6 +166,37 @@ class LoopVideoView(context: Context) : SurfaceView(context), SurfaceHolder.Call
             relayOk = false
             runCatching { current?.isLooping = true }
             releasePlayer(next); next = null
+        }
+    }
+
+    private fun onNextError() {
+        relayOk = false
+        releasePlayer(next); next = null
+        runCatching { current?.isLooping = true }
+        startLoopWatch()
+    }
+
+    private fun onCurrentError() {
+        if (released) return
+        if (!retriedPlain) {
+            // One plain single-player retry (no relay) before giving up.
+            retriedPlain = true
+            relayOk = false
+            stopLoopWatch()
+            releasePlayer(current); current = null
+            releasePlayer(next); next = null
+            val uri = sourceUri ?: run { onError?.invoke(); return }
+            val mp = newPlayer(uri, isNext = false) ?: run { onError?.invoke(); return }
+            current = mp
+            mp.isLooping = true
+            mp.setOnPreparedListener { prepared ->
+                if (released || prepared !== current) return@setOnPreparedListener
+                if (wantPlaying) runCatching { prepared.start() }
+                startLoopWatch()
+            }
+            runCatching { mp.prepareAsync() }.onFailure { onError?.invoke() }
+        } else {
+            onError?.invoke()
         }
     }
 
