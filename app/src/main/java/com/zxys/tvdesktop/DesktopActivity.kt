@@ -1493,11 +1493,13 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
             panelMessage = if (OnlineWallpaperStore.isDynamicCached(context, item.name)) {
                 "正在切换动态壁纸…"
             } else {
-                "正在下载动态壁纸 ${item.title}（约 ${item.size / 1024 / 1024}MB）…"
+                "正在下载动态壁纸 ${item.title}（约 ${item.size / 1024 / 1024}MB，屏幕自动选档）…"
             }
             try {
+                val use4k = item.name4k.isNotBlank() &&
+                    context.resources.displayMetrics.widthPixels >= 2560
                 val file = withContext(Dispatchers.IO) {
-                    OnlineWallpaperStore.downloadDynamic(context, item)
+                    OnlineWallpaperStore.downloadDynamic(context, item, use4k)
                 }
                 customVideoUriStr = Uri.fromFile(file).toString()
                 customVideoDisplayName = item.title
@@ -3225,7 +3227,7 @@ private fun SettingsPopup(
                     Spacer(modifier = Modifier.width(18.dp))
                     TvText(
                         when {
-                            onlineLoading -> "正在拉 GitHub 壁纸列表…"
+                            onlineLoading -> "正在拉壁纸列表…"
                             onlineError != null -> onlineError
                             else -> "共 ${onlineItems.size} 张 · 点选下载并设为壁纸 · 已下载的离线可用"
                         },
@@ -3252,7 +3254,7 @@ private fun SettingsPopup(
                                 }
                             }
                             WallpaperThumb(
-                                title = item.name,
+                                title = if (item.featured) "精选 · ${item.title.ifBlank { item.name }}" else item.name,
                                 subtitle = when {
                                     onlineDownloading == item.name -> "下载中…"
                                     onlineCurrentName == item.name -> "使用中 · 已下载"

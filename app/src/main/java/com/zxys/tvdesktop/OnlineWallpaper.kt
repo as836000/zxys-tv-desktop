@@ -20,10 +20,10 @@ import java.net.URL
  * one downloads the original (jsDelivr first, raw.githubusercontent as
  * fallback) into the local cache, and the cached copy is used offline.
  */
-data class OnlineWallpaper(val name: String, val path: String, val size: Long)
+data class OnlineWallpaper(val name: String, val path: String, val size: Long, val featured: Boolean = false, val title: String = "")
 
 /** v0.1.10 online dynamic loop from as836000/zxys-wallpapers. */
-data class OnlineDynamic(val name: String, val title: String, val poster: String, val size: Long)
+data class OnlineDynamic(val name: String, val title: String, val poster: String, val size: Long, val name4k: String = "", val size4k: Long = 0)
 
 object OnlineWallpaperStore {
     private const val REPO = "kitsunebishi/Wallpapers"
@@ -67,7 +67,7 @@ object OnlineWallpaperStore {
         val arr = JSONArray(json)
         return List(arr.length()) { i ->
             val o = arr.getJSONObject(i)
-            OnlineWallpaper(o.getString("name"), o.getString("path"), o.optLong("size"))
+            OnlineWallpaper(o.getString("name"), o.getString("path"), o.optLong("size"), o.optBoolean("featured"), o.optString("title"))
         }
     }
 
@@ -98,17 +98,19 @@ object OnlineWallpaperStore {
                 val arr = root.getJSONArray("static")
                 val items = List(arr.length()) { i ->
                     val o = arr.getJSONObject(i)
-                    OnlineWallpaper(o.getString("name"), o.getString("path"), o.optLong("size"))
+                    OnlineWallpaper(o.getString("name"), o.getString("path"), o.optLong("size"), o.optBoolean("featured"), o.optString("title"))
                 }.filter { it.size in 1..MAX_BYTES }
                 if (items.isNotEmpty()) {
+                    val sorted = items.distinctBy { it.name }
+                        .sortedWith(compareByDescending<OnlineWallpaper> { it.featured }.thenBy { it.name })
                     manifestFile(context).writeText(
                         JSONArray().apply {
-                            items.forEach {
-                                put(JSONObject().put("name", it.name).put("path", it.path).put("size", it.size))
+                            sorted.forEach {
+                                put(JSONObject().put("name", it.name).put("path", it.path).put("size", it.size).put("featured", it.featured).put("title", it.title))
                             }
                         }.toString()
                     )
-                    return items
+                    return sorted
                 }
             }
         }
@@ -213,7 +215,7 @@ object OnlineWallpaperStore {
                 val items = List(arr.length()) { i ->
                     val o = arr.getJSONObject(i)
                     OnlineDynamic(o.getString("name"), o.optString("title", o.getString("name")),
-                        o.optString("poster"), o.optLong("size"))
+                        o.optString("poster"), o.optLong("size"), o.optString("name4k"), o.optLong("size4k"))
                 }
                 if (items.isNotEmpty()) return items
             }
@@ -222,18 +224,19 @@ object OnlineWallpaperStore {
     }
 
     /** Downloads an online dynamic loop into the cache (R2 first). */
-    fun downloadDynamic(context: Context, item: OnlineDynamic): File {
-        val dest = File(dynamicCacheDir(context), item.name)
+    fun downloadDynamic(context: Context, item: OnlineDynamic, use4k: Boolean = false): File {
+        val fileName = if (use4k && item.name4k.isNotBlank()) item.name4k else item.name
+        val dest = File(dynamicCacheDir(context), fileName)
         if (dest.exists() && dest.length() > 0) return dest
         val urls = listOf(
-            "$R2/dynamic/${item.name}",
-            "https://cdn.jsdelivr.net/gh/as836000/zxys-wallpapers@main/dynamic/${item.name}",
-            "https://gh-proxy.com/https://raw.githubusercontent.com/as836000/zxys-wallpapers/main/dynamic/${item.name}",
+            "$R2/dynamic/$fileName",
+            "https://cdn.jsdelivr.net/gh/as836000/zxys-wallpapers@main/dynamic/$fileName",
+            "https://gh-proxy.com/https://raw.githubusercontent.com/as836000/zxys-wallpapers/main/dynamic/$fileName",
         )
         var lastError: Throwable? = null
         for (url in urls) {
             try {
-                val tmp = File(dest.parentFile, item.name + ".part")
+                val tmp = File(dest.parentFile, fileName + ".part")
                 httpDownloadTo(url, tmp)
                 if (tmp.length() == 0L) throw IllegalStateException("下载的视频为空")
                 if (dest.exists()) dest.delete()
