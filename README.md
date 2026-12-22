@@ -1,7 +1,7 @@
 # zxys-tv-desktop 电视桌面
 
 独立的 Android TV 桌面/启动器应用（不是播放器壳的一部分，也不改 ZXYS 播放器仓库）。
-横屏全屏静态壁纸桌面：左上纯文字大时钟 + 日期 + 示意天气，底部最多 5 个裸图标直接贴在
+横屏全屏壁纸桌面（v0.1.9 起壁纸在线：静态接 GitHub 现成大仓 kitsunebishi/Wallpapers，点选下载缓存、离线用缓存；APK 只留 1 张兜底图，动态为自定义/推送 mp4，循环用双播放器接力 setNextMediaPlayer 修循环黑闪）：左上纯文字大时钟 + 日期 + 示意天气，底部最多 5 个裸图标直接贴在
 壁纸上，最右边同风格裸「设置」齿轮图标。全遥控器 D-pad / OK / Back 操作。
 
 - 包名 com.zxys.tvdesktop，版本 0.1.8，minSdk 21，目标 Android TV / 安卓电视盒子。

@@ -9,7 +9,7 @@ class Prefs(context: Context) {
         context.applicationContext.getSharedPreferences("tv_desktop", Context.MODE_PRIVATE)
 
     enum class BgGroup { DYNAMIC, STATIC }
-    enum class BgKind { FRAMES, STATIC, CUSTOM, VIDEO, CUSTOM_VIDEO }
+    enum class BgKind { FRAMES, STATIC, CUSTOM, VIDEO, CUSTOM_VIDEO, ONLINE }
 
     var bgGroup: BgGroup
         get() = if (sp.getString(KEY_GROUP, BgGroup.DYNAMIC.name) == BgGroup.STATIC.name) BgGroup.STATIC else BgGroup.DYNAMIC
@@ -42,6 +42,11 @@ class Prefs(context: Context) {
     var wallpaperIndex: Int
         get() = sp.getInt(KEY_INDEX, 0)
         set(v) { sp.edit().putInt(KEY_INDEX, v).apply() }
+
+    /** v0.1.9 online wallpaper file name in the local cache (kitsunebishi/Wallpapers). */
+    var onlineWallpaperName: String
+        get() = sp.getString(KEY_ONLINE_NAME, "") ?: ""
+        set(v) { sp.edit().putString(KEY_ONLINE_NAME, v).apply() }
 
     /** User-picked local video wallpaper (SAF uri string, persisted permission). Null = none picked yet. */
     var customVideoUri: String?
@@ -128,6 +133,7 @@ class Prefs(context: Context) {
         private const val KEY_SMOOTH = "smooth_mode"
         private const val KEY_INDEX = "wallpaper_index"
         private const val KEY_VIDEO_INDEX = "video_index"
+        private const val KEY_ONLINE_NAME = "online_wallpaper_name"
         private const val KEY_CUSTOM_VIDEO_URI = "custom_video_uri"
         private const val KEY_CUSTOM_VIDEO_NAME = "custom_video_name"
         private const val KEY_HOME_CUSTOMIZED = "home_customized"
