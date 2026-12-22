@@ -12,15 +12,27 @@ android {
         applicationId = "com.zxys.tvdesktop"
         minSdk = 21
         targetSdk = 34
-        versionCode = 12
-        versionName = "0.1.11"
+        versionCode = 13
+        versionName = "0.1.12"
     }
 
+    signingConfigs {
+        create("release") {
+            // Fixed release keystore from CI secrets (env). Debug signing on CI
+            // generates a random key per runner, breaking overlay installs.
+            val ksPath = System.getenv("ANDROID_KEYSTORE_PATH")
+            if (!ksPath.isNullOrBlank()) {
+                storeFile = file(ksPath)
+                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("ANDROID_KEY_ALIAS")
+                keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+            }
+        }
+    }
     buildTypes {
         release {
             isMinifyEnabled = false
-            // Debug-signed sideload APK (same debug key since v0.1.0, overlay-installable). A formal release keystore is still needed later.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("release")
         }
     }
     compileOptions {
