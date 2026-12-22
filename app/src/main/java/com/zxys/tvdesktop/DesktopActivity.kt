@@ -1230,7 +1230,11 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !hasStoragePerm()) {
                     storagePermLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
                 }
-                dynamicPreviewIdx = currentDynamicCandidateIdx()
+                dynamicPreviewIdx = when {
+                    kind == Prefs.BgKind.VIDEO -> dynPos
+                    kind == Prefs.BgKind.CUSTOM_VIDEO -> dynVideos.size + onlineDynVisible.size
+                    else -> 0
+                }
                 delay(120)
                 runCatching { wallpaperDynamicFr.requestFocus() }
             }
@@ -1455,6 +1459,36 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
             }
         }
     }
+    fun pickOnlineDynamic(item: OnlineDynamic) {
+        if (onlineDynDownloading != null) return
+        scope.launch {
+            onlineDynDownloading = item.name
+            panelMessage = if (OnlineWallpaperStore.isDynamicCached(context, item.name)) {
+                "正在切换动态壁纸…"
+            } else {
+                "正在下载动态壁纸 ${item.title}（约 ${item.size / 1024 / 1024}MB，屏幕自动选档）…"
+            }
+            try {
+                val use4k = item.name4k.isNotBlank() &&
+                    context.resources.displayMetrics.widthPixels >= 2560
+                val file = withContext(Dispatchers.IO) {
+                    OnlineWallpaperStore.downloadDynamic(context, item, use4k)
+                }
+                customVideoUriStr = Uri.fromFile(file).toString()
+                customVideoDisplayName = item.title
+                prefs.customVideoUri = customVideoUriStr
+                prefs.customVideoName = item.title
+                setKind(Prefs.BgKind.CUSTOM_VIDEO)
+                videoFailed = false
+                panelMessage = "已切换为在线动态壁纸：${item.title}（循环播放）"
+            } catch (t: Throwable) {
+                panelMessage = "动态壁纸下载失败（网络不通），当前壁纸不变"
+            } finally {
+                onlineDynDownloading = null
+            }
+        }
+    }
+
     fun confirmDynamicPreview() {
         val idx = dynamicPreviewIdx.coerceIn(0, (dynamicCandidateCount() - 1).coerceAtLeast(0))
         when {
@@ -1496,36 +1530,6 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
         kind == Prefs.BgKind.CUSTOM_VIDEO -> "自定义动态 · ${customVideoDisplayName.ifBlank { "本地视频" }}"
         kind == Prefs.BgKind.CUSTOM && index >= frames.size -> "我的壁纸"
         else -> "内置 · %02d %s".format(framePos + 1, frames[framePos].name)
-    }
-
-    fun pickOnlineDynamic(item: OnlineDynamic) {
-        if (onlineDynDownloading != null) return
-        scope.launch {
-            onlineDynDownloading = item.name
-            panelMessage = if (OnlineWallpaperStore.isDynamicCached(context, item.name)) {
-                "正在切换动态壁纸…"
-            } else {
-                "正在下载动态壁纸 ${item.title}（约 ${item.size / 1024 / 1024}MB，屏幕自动选档）…"
-            }
-            try {
-                val use4k = item.name4k.isNotBlank() &&
-                    context.resources.displayMetrics.widthPixels >= 2560
-                val file = withContext(Dispatchers.IO) {
-                    OnlineWallpaperStore.downloadDynamic(context, item, use4k)
-                }
-                customVideoUriStr = Uri.fromFile(file).toString()
-                customVideoDisplayName = item.title
-                prefs.customVideoUri = customVideoUriStr
-                prefs.customVideoName = item.title
-                setKind(Prefs.BgKind.CUSTOM_VIDEO)
-                videoFailed = false
-                panelMessage = "已切换为在线动态壁纸：${item.title}（循环播放）"
-            } catch (t: Throwable) {
-                panelMessage = "动态壁纸下载失败（网络不通），当前壁纸不变"
-            } finally {
-                onlineDynDownloading = null
-            }
-        }
     }
 
     fun pickOnline(item: OnlineWallpaper) {
