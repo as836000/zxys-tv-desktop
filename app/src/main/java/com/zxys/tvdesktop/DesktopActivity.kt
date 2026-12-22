@@ -687,7 +687,7 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
     var promptFocused by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     // Wallpapers pushed by the player toolbox (static to static dir, dynamic to dynamic dir).
-    val pushedStaticFiles by produceState<List<File>>(emptyList(), showSettings, wallpaperPage, storageRescan) {
+    val pushedStaticFilesRaw by produceState<List<File>>(emptyList(), showSettings, wallpaperPage, storageRescan) {
         if (showSettings && wallpaperPage == WallpaperPage.STATIC) {
             val scan = withContext(Dispatchers.IO) {
                 scanPushWallpapers(context, "static", setOf("jpg", "jpeg", "png", "webp", "bmp"))
@@ -699,7 +699,7 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
             value = emptyList()
         }
     }
-    val pushedDynamicFiles by produceState<List<File>>(emptyList(), showSettings, wallpaperPage, storageRescan) {
+    val pushedDynamicFilesRaw by produceState<List<File>>(emptyList(), showSettings, wallpaperPage, storageRescan) {
         if (showSettings && wallpaperPage == WallpaperPage.DYNAMIC) {
             val scan = withContext(Dispatchers.IO) {
                 scanPushWallpapers(context, "dynamic", setOf("mp4"))
@@ -709,6 +709,48 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
         } else {
             pushedDynamicScanError = null
             value = emptyList()
+        }
+    }
+
+    // v0.1.9 dedupe (Lin: duplicates out). The same video/image must appear
+    // once: built-in and current/custom entries win, pushed copies of them
+    // are dropped. Matching is by normalized file stem, plus exact uri for
+    // the custom video and the remembered pushed-static name.
+    fun stemOf(name: String): String =
+        name.substringBeforeLast('.').lowercase().filter { it.isLetterOrDigit() }
+    val pushedDynamicFiles = remember(
+        pushedDynamicFilesRaw, customVideoUriStr, customVideoDisplayName,
+    ) {
+        val builtInStems = setOf("dynabi", "abi", stemOf("河面漂漂小青蛙"))
+        val customStem = stemOf(customVideoDisplayName)
+        val seen = mutableSetOf<String>()
+        pushedDynamicFilesRaw.filter { file ->
+            val stem = stemOf(file.name)
+            when {
+                stem in builtInStems -> false
+                customVideoUriStr != null &&
+                    Uri.fromFile(file).toString() == customVideoUriStr -> false
+                customStem.isNotBlank() && stem == customStem -> false
+                !seen.add(stem) -> false
+                else -> true
+            }
+        }
+    }
+    val pushedStaticFiles = remember(
+        pushedStaticFilesRaw, customExists, pushedStaticCurrentName, onlineName,
+    ) {
+        val frameStems = frames.map { stemOf(it.name) }.toSet()
+        val seen = mutableSetOf<String>()
+        pushedStaticFilesRaw.filter { file ->
+            val stem = stemOf(file.name)
+            when {
+                stem in frameStems -> false
+                customExists && pushedStaticCurrentName.isNotBlank() &&
+                    file.name == pushedStaticCurrentName -> false
+                onlineName.isNotBlank() && file.name == onlineName -> false
+                !seen.add(stem) -> false
+                else -> true
+            }
         }
     }
 
