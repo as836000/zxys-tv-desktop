@@ -22,8 +22,14 @@ import java.net.URL
  */
 data class OnlineWallpaper(val name: String, val path: String, val size: Long)
 
+/** v0.1.10 online dynamic loop from as836000/zxys-wallpapers. */
+data class OnlineDynamic(val name: String, val title: String, val poster: String, val size: Long)
+
 object OnlineWallpaperStore {
     private const val REPO = "kitsunebishi/Wallpapers"
+    // v0.1.10: R2 mirror first so no proxy is needed at home; jsDelivr and
+    // gh-proxy are fallbacks only.
+    private const val R2 = "https://pub-ef748f44e98d4dc7a41a4af646dfac0f.r2.dev/wallpapers"
     private const val BRANCH = "main"
     private const val MAX_BYTES = 12L * 1024 * 1024
     const val CACHE_LIMIT_BYTES = 200L * 1024 * 1024
@@ -80,6 +86,32 @@ object OnlineWallpaperStore {
         ) {
             return cached
         }
+        // R2 manifest first (no proxy), then jsDelivr/gh-proxy copies of
+        // the zxys-wallpapers manifest, then the GitHub tree API.
+        for (url in listOf(
+            "$R2/manifest.json",
+            "https://cdn.jsdelivr.net/gh/as836000/zxys-wallpapers@main/manifest.json",
+            "https://gh-proxy.com/https://raw.githubusercontent.com/as836000/zxys-wallpapers/main/manifest.json",
+        )) {
+            runCatching {
+                val root = JSONObject(httpGetText(url))
+                val arr = root.getJSONArray("static")
+                val items = List(arr.length()) { i ->
+                    val o = arr.getJSONObject(i)
+                    OnlineWallpaper(o.getString("name"), o.getString("path"), o.optLong("size"))
+                }.filter { it.size in 1..MAX_BYTES }
+                if (items.isNotEmpty()) {
+                    manifestFile(context).writeText(
+                        JSONArray().apply {
+                            items.forEach {
+                                put(JSONObject().put("name", it.name).put("path", it.path).put("size", it.size))
+                            }
+                        }.toString()
+                    )
+                    return items
+                }
+            }
+        }
         return try {
             val body = httpGetText(
                 "https://api.github.com/repos/$REPO/git/trees/$BRANCH?recursive=1"
@@ -121,7 +153,8 @@ object OnlineWallpaperStore {
         if (f.exists() && f.length() > 0) {
             BitmapFactory.decodeFile(f.absolutePath)?.let { return it }
         }
-        val bytes = runCatching { httpGetBytes(thumbUrl(item)) }.getOrNull() ?: return null
+        val bytes = runCatching { httpGetBytes("$R2/thumbs/${item.name}") }
+            .getOrElse { runCatching { httpGetBytes(thumbUrl(item)) }.getOrNull() } ?: return null
         runCatching { f.writeBytes(bytes) }
         return BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
     }
@@ -137,7 +170,9 @@ object OnlineWallpaperStore {
             return dest
         }
         val urls = listOf(
+            "$R2/static/${item.name}",
             "https://cdn.jsdelivr.net/gh/$REPO@$BRANCH/${item.path}",
+            "https://gh-proxy.com/https://raw.githubusercontent.com/$REPO/$BRANCH/${item.path}",
             "https://raw.githubusercontent.com/$REPO/$BRANCH/${item.path}",
         )
         var lastError: Throwable? = null
@@ -156,6 +191,55 @@ object OnlineWallpaperStore {
             } catch (t: Throwable) {
                 lastError = t
             }
+        }
+        throw lastError ?: IllegalStateException("下载失败")
+    }
+
+    fun dynamicCacheDir(context: Context): File =
+        File(context.filesDir, "online_dynamic").apply { mkdirs() }
+
+    fun isDynamicCached(context: Context, name: String): Boolean =
+        File(dynamicCacheDir(context), name).let { it.exists() && it.length() > 0 }
+
+    /** Online dynamic list from the same manifest (R2 first). */
+    fun fetchDynamicList(context: Context): List<OnlineDynamic> {
+        for (url in listOf(
+            "$R2/manifest.json",
+            "https://cdn.jsdelivr.net/gh/as836000/zxys-wallpapers@main/manifest.json",
+            "https://gh-proxy.com/https://raw.githubusercontent.com/as836000/zxys-wallpapers/main/manifest.json",
+        )) {
+            runCatching {
+                val arr = JSONObject(httpGetText(url)).getJSONArray("dynamic")
+                val items = List(arr.length()) { i ->
+                    val o = arr.getJSONObject(i)
+                    OnlineDynamic(o.getString("name"), o.optString("title", o.getString("name")),
+                        o.optString("poster"), o.optLong("size"))
+                }
+                if (items.isNotEmpty()) return items
+            }
+        }
+        return emptyList()
+    }
+
+    /** Downloads an online dynamic loop into the cache (R2 first). */
+    fun downloadDynamic(context: Context, item: OnlineDynamic): File {
+        val dest = File(dynamicCacheDir(context), item.name)
+        if (dest.exists() && dest.length() > 0) return dest
+        val urls = listOf(
+            "$R2/dynamic/${item.name}",
+            "https://cdn.jsdelivr.net/gh/as836000/zxys-wallpapers@main/dynamic/${item.name}",
+            "https://gh-proxy.com/https://raw.githubusercontent.com/as836000/zxys-wallpapers/main/dynamic/${item.name}",
+        )
+        var lastError: Throwable? = null
+        for (url in urls) {
+            try {
+                val tmp = File(dest.parentFile, item.name + ".part")
+                httpDownloadTo(url, tmp)
+                if (tmp.length() == 0L) throw IllegalStateException("下载的视频为空")
+                if (dest.exists()) dest.delete()
+                if (!tmp.renameTo(dest)) { tmp.copyTo(dest, overwrite = true); tmp.delete() }
+                return dest
+            } catch (t: Throwable) { lastError = t }
         }
         throw lastError ?: IllegalStateException("下载失败")
     }

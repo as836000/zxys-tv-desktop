@@ -627,6 +627,8 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
     var onlineError by remember { mutableStateOf<String?>(null) }
     var onlineDownloading by remember { mutableStateOf<String?>(null) }
     var onlineCached by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var onlineDynItems by remember { mutableStateOf<List<OnlineDynamic>>(emptyList()) }
+    var onlineDynDownloading by remember { mutableStateOf<String?>(null) }
     var cacheBytes by remember { mutableStateOf(0L) }
     var autoPlay by remember { mutableStateOf(prefs.autoPlay) }
     var smooth by remember { mutableStateOf(prefs.smoothMode) }
@@ -1213,6 +1215,11 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                 runCatching { wallpaperStaticFr.requestFocus() }
             }
             WallpaperPage.DYNAMIC -> {
+                if (onlineDynItems.isEmpty()) {
+                    onlineDynItems = withContext(Dispatchers.IO) {
+                        OnlineWallpaperStore.fetchDynamicList(context)
+                    }
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !hasStoragePerm()) {
                     storagePermLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
                 }
@@ -1479,6 +1486,34 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
         else -> "内置 · %02d %s".format(framePos + 1, frames[framePos].name)
     }
 
+    fun pickOnlineDynamic(item: OnlineDynamic) {
+        if (onlineDynDownloading != null) return
+        scope.launch {
+            onlineDynDownloading = item.name
+            panelMessage = if (OnlineWallpaperStore.isDynamicCached(context, item.name)) {
+                "正在切换动态壁纸…"
+            } else {
+                "正在下载动态壁纸 ${item.title}（约 ${item.size / 1024 / 1024}MB）…"
+            }
+            try {
+                val file = withContext(Dispatchers.IO) {
+                    OnlineWallpaperStore.downloadDynamic(context, item)
+                }
+                customVideoUriStr = Uri.fromFile(file).toString()
+                customVideoDisplayName = item.title
+                prefs.customVideoUri = customVideoUriStr
+                prefs.customVideoName = item.title
+                setKind(Prefs.BgKind.CUSTOM_VIDEO)
+                videoFailed = false
+                panelMessage = "已切换为在线动态壁纸：${item.title}（循环播放）"
+            } catch (t: Throwable) {
+                panelMessage = "动态壁纸下载失败（网络不通），当前壁纸不变"
+            } finally {
+                onlineDynDownloading = null
+            }
+        }
+    }
+
     fun pickOnline(item: OnlineWallpaper) {
         if (onlineDownloading != null) return
         scope.launch {
@@ -1649,7 +1684,21 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
         }
     }
 
-    val dynamicTiles = listOf(
+    // v0.1.10 online dynamics; the frog is built in, so its online copy is
+    // deduped out (same loop must not appear twice).
+    val dynamicTiles = onlineDynItems
+        .filter { it.name != "dyn_abi.mp4" }
+        .map { item ->
+            DesktopTile(
+                TileGlyph.VIDEO,
+                "在线 · ${item.title}",
+                when {
+                    onlineDynDownloading == item.name -> "下载中…"
+                    OnlineWallpaperStore.isDynamicCached(context, item.name) -> "已下载 · 点选使用"
+                    else -> "点选下载（约 ${item.size / 1024 / 1024}MB）"
+                },
+            ) { pickOnlineDynamic(item) }
+        } + listOf(
         DesktopTile(TileGlyph.VIDEO, "自定义动态壁纸", when {
             customVideoUriStr == null -> "从本地/U盘选mp4循环播放"
             kind == Prefs.BgKind.CUSTOM_VIDEO -> "使用中，点击更换"

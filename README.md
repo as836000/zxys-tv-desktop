@@ -84,3 +84,7 @@
 ./gradlew :app:assembleRelease
 
 产物在 app/build/outputs/apk/release/。
+
+- v0.1.10：壁纸免代理——清单/缩略图/原图优先走 R2 镜像，jsDelivr/gh-proxy 兜底；
+  动态壁纸在线列表（as836000/zxys-wallpapers 仓：海边蓝调、夏日树屋，点选下载缓存，
+  小青蛙内置不重复出）。小青蛙与 11 张内置帧保留。
