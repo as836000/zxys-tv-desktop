@@ -1,0 +1,39 @@
+name: Publish Release APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Build run id holding the APK artifact
+        required: true
+      tag:
+        description: Release tag to attach the APK to and publish
+        required: true
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download APK artifact from build run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh run download "${{ inputs.run_id }}" --repo "${{ github.repository }}" --dir artifact
+          find artifact -name '*.apk' -exec ls -lh {} \;
+          APK=$(find artifact -name '*.apk' | head -n1)
+          cp "$APK" "zxys-tv-desktop-${{ inputs.tag }}.apk"
+          ls -lh "zxys-tv-desktop-${{ inputs.tag }}.apk"
+      - name: Upload to release and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh release upload "${{ inputs.tag }}" "zxys-tv-desktop-${{ inputs.tag }}.apk" --repo "${{ github.repository }}" --clobber
+          gh release edit "${{ inputs.tag }}" --repo "${{ github.repository }}" --draft=false
+          gh release view "${{ inputs.tag }}" --repo "${{ github.repository }}"
