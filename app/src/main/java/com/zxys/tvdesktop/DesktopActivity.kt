@@ -17,6 +17,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
+import android.media.MediaPlayer
 import android.provider.OpenableColumns
 import android.os.Bundle
 import android.view.WindowManager
@@ -26,6 +27,8 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -607,6 +610,7 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
     var customExists by remember { mutableStateOf(customWallpaperFile(context).exists()) }
     var videoIndex by remember { mutableIntStateOf(prefs.videoIndex) }
     var videoView by remember { mutableStateOf<VideoView?>(null) }
+    var videoRevealed by remember { mutableStateOf(false) }
     var videoFailed by remember { mutableStateOf(false) }
     var customVideoUriStr by remember { mutableStateOf(prefs.customVideoUri) }
     var customVideoDisplayName by remember { mutableStateOf(prefs.customVideoName) }
@@ -939,10 +943,19 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
     val dynSourceKey = if (kind == Prefs.BgKind.VIDEO) "b$dynPos" else "c$customVideoUriStr"
     val dynamicPlaying = (kind == Prefs.BgKind.VIDEO || kind == Prefs.BgKind.CUSTOM_VIDEO) &&
         !smooth && !showSettings && !saverOn
-    LaunchedEffect(dynSourceKey) { videoFailed = false }
+    LaunchedEffect(dynSourceKey) { videoFailed = false; videoRevealed = false }
     LaunchedEffect(dynamicPlaying, videoFailed, dynSourceKey) {
+        if (!dynamicPlaying) videoRevealed = false
         val vv = videoView ?: return@LaunchedEffect
-        if (dynamicPlaying && !videoFailed) vv.start() else vv.pause()
+        if (dynamicPlaying && !videoFailed) {
+            vv.start()
+            // Some OEM players never send VIDEO_RENDERING_START on resume;
+            // reveal anyway shortly after start so the poster cannot stick.
+            delay(1500)
+            if (dynamicPlaying && vv.isPlaying) videoRevealed = true
+        } else {
+            vv.pause()
+        }
     }
     // A selected dynamic wallpaper that cannot play (file deleted, USB pulled,
     // unsupported format) falls back to the default frame instead of a black screen.
@@ -1573,6 +1586,16 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                                 setOnPreparedListener { mp ->
                                     mp.isLooping = true
                                     mp.setVolume(0f, 0f)
+                                    // Poster stays on top until the first frame is
+                                    // actually rendering, then fades out: the black
+                                    // SurfaceView never shows (Projectivy/ExoPlayer
+                                    // style poster-over-video handoff).
+                                    mp.setOnInfoListener { _, what, _ ->
+                                        if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
+                                            videoRevealed = true
+                                        }
+                                        false
+                                    }
                                     if (dynamicPlaying) start()
                                 }
                                 setOnErrorListener { _, _, _ ->
@@ -1584,6 +1607,28 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                         },
                         modifier = Modifier.fillMaxSize(),
                     )
+                }
+                val posterAlpha by animateFloatAsState(
+                    targetValue = if (videoRevealed) 0f else 1f,
+                    animationSpec = tween(if (smooth) 0 else 350),
+                    label = "posterFade",
+                )
+                if (posterAlpha > 0.01f) {
+                    if (kind == Prefs.BgKind.VIDEO) {
+                        Image(
+                            painter = painterResource(dynVideos[dynPos].posterResId),
+                            contentDescription = null,
+                            modifier = Modifier.fillMaxSize().graphicsLayer { alpha = posterAlpha },
+                            contentScale = ContentScale.Crop,
+                        )
+                    } else {
+                        Image(
+                            painter = painterResource(frames[framePos].resId),
+                            contentDescription = null,
+                            modifier = Modifier.fillMaxSize().graphicsLayer { alpha = posterAlpha },
+                            contentScale = ContentScale.Crop,
+                        )
+                    }
                 }
             }
         } else if (kind == Prefs.BgKind.STATIC) {
@@ -1628,6 +1673,18 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                 .fillMaxSize()
                 .drawBehind {
                     val deep = Color(0xFF0A1E4E)
+                    // Bottom scrim keeps the icon row readable on bright
+                    // wallpapers (Projectivy-style wallpaper dimming, restrained).
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            colorStops = arrayOf(
+                                0.62f to Color.Transparent,
+                                1f to Color.Black.copy(alpha = 0.38f),
+                            ),
+                            startY = 0f,
+                            endY = size.height,
+                        ),
+                    )
                     drawRect(
                         brush = Brush.radialGradient(
                             colorStops = arrayOf(
@@ -1670,7 +1727,7 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                     }
                     TvText(timeText, clockTimeSize, bold = true)
                     Spacer(modifier = Modifier.height(4.dp))
-                    TvText(dateText, clockDateSize)
+                    TvText(dateText, clockDateSize, alpha = 0.92f)
                     Spacer(modifier = Modifier.height(8.dp))
                     val wd = weatherData
                     if (weatherEnabled && wd != null) {
@@ -1747,7 +1804,7 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
             // Bottom row: at most 5 bare app icons (left) + dark-chassis Settings entry (right, separate).
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(26.dp),
+                horizontalArrangement = Arrangement.spacedBy(30.dp),
                 verticalAlignment = Alignment.Bottom,
             ) {
                 if (homeApps.isEmpty()) {
@@ -2134,6 +2191,11 @@ private fun HomeAppIcon(
     onMenu: (() -> Unit)? = null,
 ) {
     var focused by remember { mutableStateOf(false) }
+    val iconScale by animateFloatAsState(
+        targetValue = if (focused) 1.18f else 1f,
+        animationSpec = tween(if (smooth) 0 else 160),
+        label = "homeIconScale",
+    )
     val shape = RoundedCornerShape(22.dp)
     val liftPx = with(LocalDensity.current) { 8.dp.toPx() }
     Column(
@@ -2156,8 +2218,7 @@ private fun HomeAppIcon(
             modifier = Modifier
                 .size(84.dp)
                 .graphicsLayer {
-                    val s = if (focused) 1.45f else 1f
-                    scaleX = s; scaleY = s
+                    scaleX = iconScale; scaleY = iconScale
                     transformOrigin = TransformOrigin(0.5f, 1f)
                 }
                 .clip(shape)
@@ -2188,7 +2249,7 @@ private fun HomeAppIcon(
             modifier = Modifier
                 .width(104.dp)
                 .clip(RoundedCornerShape(50))
-                .background(Color.Black.copy(alpha = if (focused) 0.78f else 0.58f))
+                .background(if (focused) Color(0xFF3B2A63).copy(alpha = 0.92f) else Color.Black.copy(alpha = 0.58f))
                 .padding(horizontal = 10.dp, vertical = 5.dp),
             contentAlignment = Alignment.Center,
         ) {
@@ -2204,6 +2265,11 @@ private fun HomeSettingsIcon(
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
+    val gearScale by animateFloatAsState(
+        targetValue = if (focused) 1.12f else 1f,
+        animationSpec = tween(if (smooth) 0 else 160),
+        label = "gearScale",
+    )
     val shape = RoundedCornerShape(28.dp)
     val liftPx = with(LocalDensity.current) { 8.dp.toPx() }
     Column(
@@ -2222,8 +2288,7 @@ private fun HomeSettingsIcon(
             modifier = Modifier
                 .size(96.dp)
                 .graphicsLayer {
-                    val sc = if (focused) 1.22f else 1f
-                    scaleX = sc; scaleY = sc
+                    scaleX = gearScale; scaleY = gearScale
                     transformOrigin = TransformOrigin(0.5f, 1f)
                 }
                 .clip(shape)
