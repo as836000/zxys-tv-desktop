@@ -169,7 +169,7 @@ private enum class WallpaperPage { NONE, HUB, STATIC, DYNAMIC }
 
 private enum class TileGlyph {
     WALLPAPER, IMAGE, VIDEO, TRASH, PREV, NEXT, LOOP, HOME, MOON, SUN, REFRESH,
-    GAUGE, PLAY, FREEZE, UNFREEZE, RESTORE, DEFAULT_HOME, CLOCK, CALENDAR,
+    GAUGE, PLAY, FREEZE, UNFREEZE, RESTORE, DEFAULT_HOME, CLOCK, CALENDAR, MORE,
 }
 
 private data class DesktopTile(
@@ -635,6 +635,7 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
     var message by remember { mutableStateOf<String?>(null) }
     var panelMessage by remember { mutableStateOf<String?>(null) }
     var showManageHome by remember { mutableStateOf(false) }
+    var showMoreSettings by remember { mutableStateOf(false) }
     var actionApp by remember { mutableStateOf<TvApp?>(null) }
     var actionFromHome by remember { mutableStateOf(false) }
     var wasAction by remember { mutableStateOf(false) }
@@ -1073,6 +1074,8 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
     val settingsBtnFr = remember { FocusRequester() }
     val tabRequesters = remember { List(4) { FocusRequester() } }
     val firstTileFr = remember { FocusRequester() }
+    val moreTileFr = remember { FocusRequester() }
+    val moreFirstFr = remember { FocusRequester() }
     val pickerFirstFr = remember { FocusRequester() }
     val manageFirstFr = remember { FocusRequester() }
     var wasWallpaper by remember { mutableStateOf(false) }
@@ -1086,6 +1089,7 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
             runCatching { tabRequesters[category.ordinal].requestFocus() }
         } else {
             wallpaperPage = WallpaperPage.NONE
+            showMoreSettings = false
             if (hasOpenedSettings) {
                 delay(90)
                 if (homeApps.isNotEmpty()) runCatching { firstAppFr.requestFocus() }
@@ -1178,8 +1182,21 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
         wasAction = actionApp != null
     }
 
+    var wasMoreSettings by remember { mutableStateOf(false) }
+    LaunchedEffect(showMoreSettings) {
+        if (showMoreSettings) {
+            delay(120)
+            runCatching { moreFirstFr.requestFocus() }
+        } else if (showSettings && wasMoreSettings) {
+            delay(90)
+            runCatching { moreTileFr.requestFocus() }
+        }
+        wasMoreSettings = showMoreSettings
+    }
+
     BackHandler(enabled = showSettings) {
         when {
+            showMoreSettings -> showMoreSettings = false
             showManageHome -> showManageHome = false
             wallpaperPage == WallpaperPage.STATIC || wallpaperPage == WallpaperPage.DYNAMIC ->
                 wallpaperPage = WallpaperPage.HUB
@@ -1357,104 +1374,106 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
         kind == Prefs.BgKind.CUSTOM && index >= frames.size -> "我的壁纸"
         else -> "%02d %s".format(framePos + 1, frames[framePos].name)
     }
-    val desktopTiles = mutableListOf(
+    // v0.1.8 settings declutter: main page keeps only the six common entries;
+    // everything else lives in the More page. No feature is removed.
+    val desktopTiles = listOf(
         DesktopTile(TileGlyph.WALLPAPER, "壁纸", switchValue) {
             wallpaperPage = WallpaperPage.HUB
         },
-    ).apply {
-        addAll(listOf(
-            DesktopTile(TileGlyph.CLOCK, "时钟大小", when (clockSize) {
+        DesktopTile(TileGlyph.HOME, "首页图标", if (homeCustomized) "已自定义 · ${resolvedPinCount()}/5" else "默认顺序") {
+            showManageHome = true
+            wallpaperPage = WallpaperPage.NONE
+        },
+        DesktopTile(TileGlyph.SUN, "天气", when {
+            !weatherEnabled -> "关 · 点此开启"
+            weatherBusy -> "更新中…"
+            weatherData != null -> "${weatherData!!.city} ${weatherData!!.temp}° ${wxLabel(weatherData!!.code)} · 点此刷新"
+            else -> "已开启 · 点此刷新"
+        }) {
+            if (!weatherEnabled) {
+                ensureWeatherOn()
+            } else if (hasLocationPerm()) {
+                fetchWeatherNow()
+            } else {
+                locationPermLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
+            }
+        },
+        DesktopTile(
+            TileGlyph.DEFAULT_HOME, "默认桌面",
+            if (isDefaultHome) "已是默认 · 点此恢复原桌面" else "未默认 · 点此设为默认",
+        ) {
+            if (isDefaultHome) {
+                panelMessage = HomeManager.restoreOriginal(context, prefs)
+                isDefaultHome = HomeManager.isDefaultHome(context)
+            } else {
+                requestDefaultHome(false)
+            }
+        },
+        DesktopTile(TileGlyph.FREEZE, "开机广告", "点此打开助手冻结") {
+            val ok = FreezeAdvert.open(context, "hide_ad")
+            panelMessage = if (ok) null else "未安装桌面冻结助手，无法冻结开机广告"
+        },
+        DesktopTile(TileGlyph.MORE, "更多设置", "时钟 · 屏保 · 流畅模式等") {
+            showMoreSettings = true
+        },
+    )
+
+    val moreTiles = listOf(
+        DesktopTile(TileGlyph.CLOCK, "时钟大小", when (clockSize) {
+            Prefs.ClockSize.LARGE -> "大"
+            Prefs.ClockSize.MEDIUM -> "中（默认）"
+            Prefs.ClockSize.SMALL -> "小"
+        }) {
+            val next = when (clockSize) {
+                Prefs.ClockSize.LARGE -> Prefs.ClockSize.MEDIUM
+                Prefs.ClockSize.MEDIUM -> Prefs.ClockSize.SMALL
+                Prefs.ClockSize.SMALL -> Prefs.ClockSize.LARGE
+            }
+            clockSize = next
+            prefs.clockSize = next
+            panelMessage = "时钟大小已设为：" + when (next) {
                 Prefs.ClockSize.LARGE -> "大"
                 Prefs.ClockSize.MEDIUM -> "中（默认）"
                 Prefs.ClockSize.SMALL -> "小"
-            }) {
-                val next = when (clockSize) {
-                    Prefs.ClockSize.LARGE -> Prefs.ClockSize.MEDIUM
-                    Prefs.ClockSize.MEDIUM -> Prefs.ClockSize.SMALL
-                    Prefs.ClockSize.SMALL -> Prefs.ClockSize.LARGE
-                }
-                clockSize = next
-                prefs.clockSize = next
-                panelMessage = "时钟大小已设为：" + when (next) {
-                    Prefs.ClockSize.LARGE -> "大"
-                    Prefs.ClockSize.MEDIUM -> "中（默认）"
-                    Prefs.ClockSize.SMALL -> "小"
-                }
-            },
-            DesktopTile(TileGlyph.CALENDAR, "月历挂件", if (calendarOn) "开" else "关（默认）") {
-                calendarOn = !calendarOn
-                prefs.calendarOn = calendarOn
-                panelMessage = if (calendarOn) "月历挂件已开：显示在右上角" else "月历挂件已关"
-            },
-            DesktopTile(TileGlyph.HOME, "首页图标", if (homeCustomized) "已自定义 · ${resolvedPinCount()}/5" else "默认顺序") {
-                showManageHome = true
-                wallpaperPage = WallpaperPage.NONE
-            },
-            DesktopTile(TileGlyph.MOON, "闲置屏保", if (saverMinutes == 0) "关" else "${saverMinutes}分钟无操作") {
-                val options = listOf(0, 2, 5, 10)
-                val next = options[(options.indexOf(saverMinutes).coerceAtLeast(0) + 1) % options.size]
-                saverMinutes = next
-                prefs.saverMinutes = next
-                lastInteract = SystemClock.uptimeMillis()
-                panelMessage = if (next == 0) "闲置屏保已关" else "闲置屏保已开：${next}分钟无操作进入，按任意键退出"
-            },
-            DesktopTile(TileGlyph.SUN, "真实天气", when {
-                !weatherEnabled -> "关（显示示意天气）"
-                weatherBusy -> "更新中…"
-                weatherData != null -> "${weatherData!!.city} ${weatherData!!.temp}° ${wxLabel(weatherData!!.code)}"
-                else -> "已开启，获取中"
-            }) {
-                if (!weatherEnabled) {
-                    ensureWeatherOn()
-                } else {
-                    weatherEnabled = false
-                    prefs.weatherEnabled = false
-                    panelMessage = "真实天气已关，显示示意天气"
-                }
-            },
-            DesktopTile(TileGlyph.REFRESH, "刷新天气", if (weatherBusy) "更新中…" else "手动刷新") {
-                if (!weatherEnabled) {
-                    panelMessage = "请先开启真实天气（上一项）"
-                } else if (hasLocationPerm()) {
-                    fetchWeatherNow()
-                } else {
-                    locationPermLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
-                }
-            },
-            DesktopTile(TileGlyph.GAUGE, "老电视流畅模式", if (smooth) "开" else "关") {
-                setSmooth(!smooth)
-                panelMessage = if (smooth) "流畅模式已开：停轮播，动态壁纸只显示海报，焦点框加粗" else "流畅模式已关"
-            },
-            DesktopTile(TileGlyph.PLAY, "播放器壳", "打开") {
-                val ok = PlayerShell.open(context)
-                panelMessage = if (ok) null else "未安装播放器壳，无法打开"
-            },
-            DesktopTile(TileGlyph.FREEZE, "冻结开机广告", "点此打开助手并冻结") {
-                val ok = FreezeAdvert.open(context, "hide_ad")
-                panelMessage = if (ok) null else "未安装桌面冻结助手，无法冻结开机广告"
-            },
-            DesktopTile(TileGlyph.UNFREEZE, "解冻开机广告", "恢复开机广告") {
-                val ok = FreezeAdvert.open(context, "show_ad")
-                panelMessage = if (ok) null else "未安装桌面冻结助手，无法解冻开机广告"
-            },
-            DesktopTile(TileGlyph.RESTORE, "恢复原桌面", "恢复") {
-                panelMessage = HomeManager.restoreOriginal(context, prefs)
-            },
-            DesktopTile(TileGlyph.DEFAULT_HOME, "设为默认桌面（开机自启）", if (isDefaultHome) "已是默认桌面" else "点此确认一次") {
-                requestDefaultHome(false)
-            },
-        ))
-    }
+            }
+        },
+        DesktopTile(TileGlyph.CALENDAR, "月历挂件", if (calendarOn) "开" else "关（默认）") {
+            calendarOn = !calendarOn
+            prefs.calendarOn = calendarOn
+            panelMessage = if (calendarOn) "月历挂件已开：显示在右上角" else "月历挂件已关"
+        },
+        DesktopTile(TileGlyph.MOON, "闲置屏保", if (saverMinutes == 0) "关" else "${saverMinutes}分钟无操作") {
+            val options = listOf(0, 2, 5, 10)
+            val next = options[(options.indexOf(saverMinutes).coerceAtLeast(0) + 1) % options.size]
+            saverMinutes = next
+            prefs.saverMinutes = next
+            lastInteract = SystemClock.uptimeMillis()
+            panelMessage = if (next == 0) "闲置屏保已关" else "闲置屏保已开：${next}分钟无操作进入，按任意键退出"
+        },
+        DesktopTile(TileGlyph.GAUGE, "老电视流畅模式", if (smooth) "开" else "关") {
+            setSmooth(!smooth)
+            panelMessage = if (smooth) "流畅模式已开：停轮播，动态壁纸只显示海报，焦点框加粗" else "流畅模式已关"
+        },
+        DesktopTile(TileGlyph.PLAY, "播放器壳", "打开") {
+            val ok = PlayerShell.open(context)
+            panelMessage = if (ok) null else "未安装播放器壳，无法打开"
+        },
+        DesktopTile(TileGlyph.SUN, "真实天气", if (weatherEnabled) "开 · 点此关闭" else "已关") {
+            if (weatherEnabled) {
+                weatherEnabled = false
+                prefs.weatherEnabled = false
+                panelMessage = "真实天气已关，显示示意天气"
+            } else {
+                panelMessage = "天气已关，回上一页点「天气」开启"
+            }
+        },
+        DesktopTile(TileGlyph.UNFREEZE, "解冻开机广告", "恢复开机广告") {
+            val ok = FreezeAdvert.open(context, "show_ad")
+            panelMessage = if (ok) null else "未安装桌面冻结助手，无法解冻开机广告"
+        },
+    )
 
     val staticTiles = mutableListOf(
-        DesktopTile(TileGlyph.PREV, "上一张", "预览上一张") {
-            moveStaticPreview(-1)
-            panelMessage = "预览上一张，按确定设为当前"
-        },
-        DesktopTile(TileGlyph.NEXT, "下一张", "预览下一张") {
-            moveStaticPreview(1)
-            panelMessage = "预览下一张，按确定设为当前"
-        },
         DesktopTile(TileGlyph.LOOP, "自动轮播", if (autoPlay) "开" else "关") {
             setAutoPlay(!autoPlay)
             panelMessage = if (autoPlay) "自动轮播已开（每6秒换一张）" else "自动轮播已关"
@@ -1799,11 +1818,14 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                     category = c
                     wallpaperPage = WallpaperPage.NONE
                     showManageHome = false
+                    showMoreSettings = false
                 },
                 wallpaperPage = wallpaperPage,
                 onWallpaperPage = { wallpaperPage = it },
                 showManageHome = showManageHome,
+                showMoreSettings = showMoreSettings,
                 desktopTiles = desktopTiles,
+                moreTiles = moreTiles,
                 staticTiles = staticTiles,
                 dynamicTiles = dynamicTiles,
                 currentWallpaperValue = switchValue,
@@ -1841,6 +1863,8 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                 onConfirmDynamicPreview = { confirmDynamicPreview() },
                 tabRequesters = tabRequesters,
                 firstTileRequester = firstTileFr,
+                moreTileRequester = moreTileFr,
+                moreFirstRequester = moreFirstFr,
                 pickerFirstRequester = pickerFirstFr,
                 manageFirstRequester = manageFirstFr,
                 wallpaperHubRequester = wallpaperHubFr,
@@ -2673,7 +2697,9 @@ private fun SettingsPopup(
     wallpaperPage: WallpaperPage,
     onWallpaperPage: (WallpaperPage) -> Unit,
     showManageHome: Boolean,
+    showMoreSettings: Boolean,
     desktopTiles: List<DesktopTile>,
+    moreTiles: List<DesktopTile>,
     staticTiles: List<DesktopTile>,
     dynamicTiles: List<DesktopTile>,
     currentWallpaperValue: String,
@@ -2709,6 +2735,8 @@ private fun SettingsPopup(
     onConfirmDynamicPreview: () -> Unit,
     tabRequesters: List<FocusRequester>,
     firstTileRequester: FocusRequester,
+    moreTileRequester: FocusRequester,
+    moreFirstRequester: FocusRequester,
     pickerFirstRequester: FocusRequester,
     manageFirstRequester: FocusRequester,
     wallpaperHubRequester: FocusRequester,
@@ -2884,7 +2912,7 @@ private fun SettingsPopup(
                 SettingsCategory.entries.forEachIndexed { i, cat ->
                     SettingsTab(
                         label = cat.label,
-                        selected = category == cat && wallpaperPage == WallpaperPage.NONE && !showManageHome,
+                        selected = category == cat && wallpaperPage == WallpaperPage.NONE && !showManageHome && !showMoreSettings,
                         requester = tabRequesters.getOrNull(i),
                         smooth = smooth,
                         onClick = { onCategory(cat) },
@@ -2896,7 +2924,7 @@ private fun SettingsPopup(
             if (wallpaperPage == WallpaperPage.HUB) {
                 TvText("壁纸", 28, bold = true)
                 Spacer(modifier = Modifier.height(6.dp))
-                TvText("当前：$currentWallpaperValue。先选静态壁纸还是动态壁纸，返回回到桌面设置。", 19, alpha = 0.95f)
+                TvText("当前：$currentWallpaperValue", 19, alpha = 0.95f)
                 Spacer(modifier = Modifier.height(18.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -2918,8 +2946,7 @@ private fun SettingsPopup(
                     )
                 }
                 Spacer(modifier = Modifier.height(18.dp))
-                TvText("播放器工具箱推送的图片会自动出现在静态壁纸页，推送的视频会自动出现在动态壁纸页（静对静、动对动）。", 18, alpha = 0.95f)
-                TvText("推送目录：静态 /sdcard/ZXYS/wallpapers/static/　动态 /sdcard/ZXYS/wallpapers/dynamic/", 17, alpha = 0.9f)
+                TvText("推送目录：/sdcard/ZXYS/wallpapers/static|dynamic/", 17, alpha = 0.9f)
             } else if (wallpaperPage == WallpaperPage.STATIC) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     TvText("静态壁纸", 28, bold = true)
@@ -3006,8 +3033,7 @@ private fun SettingsPopup(
                     }
                 }
                 Spacer(modifier = Modifier.height(14.dp))
-                TvText("原生 2340×1080 横版静态帧、内置静态横版（尺寸放大、非原生8K）、我的壁纸和推送图片都在这里选。自动轮播只轮换静态图片。左右键或上一张/下一张只预览，按确定才设为当前。", 18, alpha = 0.95f)
-                TvText("推送目录：/sdcard/ZXYS/wallpapers/static/（播放器工具箱把图片推到这里后会列在下面的「选择静态壁纸」里）", 17, alpha = 0.9f)
+                TvText("左右键预览，确定设为当前。", 18, alpha = 0.95f)
                 Spacer(modifier = Modifier.height(12.dp))
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(3),
@@ -3029,7 +3055,7 @@ private fun SettingsPopup(
                     if (pushedStaticScanError != null) {
                         TvText(pushedStaticScanError!!, 17, bold = true, color = Color(0xFFFFB4A2))
                     } else {
-                        TvText("还没有推送图片：用播放器工具箱上传图片后会显示在这里，也可以点上面「自定义静态壁纸」从相册/U盘选。", 17, alpha = 0.9f)
+                        TvText("还没有推送图片。", 17, alpha = 0.9f)
                     }
                 }
                 Spacer(modifier = Modifier.height(10.dp))
@@ -3213,8 +3239,7 @@ private fun SettingsPopup(
                     }
                 }
                 Spacer(modifier = Modifier.height(14.dp))
-                TvText("这里只显示海报帧，不在设置里播放视频。左右键只预览，按确定才设为当前。流畅模式开着时，动态壁纸只显示海报、不播放视频；关掉流畅模式后才会循环播放。", 18, alpha = 0.95f)
-                TvText("推送目录：/sdcard/ZXYS/wallpapers/dynamic/（播放器工具箱把 mp4 推到这里后会列在下面的「选择动态壁纸」里）", 17, alpha = 0.9f)
+                TvText("左右键预览，确定设为当前。流畅模式开时只显示海报。", 18, alpha = 0.95f)
                 Spacer(modifier = Modifier.height(12.dp))
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(3),
@@ -3236,7 +3261,7 @@ private fun SettingsPopup(
                     if (pushedDynamicScanError != null) {
                         TvText(pushedDynamicScanError!!, 17, bold = true, color = Color(0xFFFFB4A2))
                     } else {
-                        TvText("还没有推送视频：用播放器工具箱上传 mp4 后会显示在这里，也可以点上面「自定义动态壁纸」从本地/U盘选。", 17, alpha = 0.9f)
+                        TvText("还没有推送视频。", 17, alpha = 0.9f)
                     }
                 }
                 Spacer(modifier = Modifier.height(10.dp))
@@ -3334,10 +3359,31 @@ private fun SettingsPopup(
                     }
                 }
                 }
+            } else if (showMoreSettings) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TvText("更多设置", 28, bold = true)
+                    Spacer(modifier = Modifier.width(18.dp))
+                    TvText("返回回到桌面设置", 17, alpha = 0.92f)
+                }
+                Spacer(modifier = Modifier.height(14.dp))
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(3),
+                    modifier = Modifier.fillMaxSize(),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    itemsIndexed(moreTiles, key = { _, t -> t.title }) { tileIdx, tile ->
+                        DesktopSettingTile(
+                            tile = tile,
+                            smooth = smooth,
+                            firstRequester = if (tileIdx == 0) moreFirstRequester else null,
+                        )
+                    }
+                }
             } else if (showManageHome) {
                 TvText("首页图标管理（最多 5 个）", 24, bold = true)
                 TvText(
-                    "聚焦一个图标按菜单键：上移 / 下移 / 移除 / 打开。确定键直接打开应用。返回回到桌面设置。",
+                    "菜单键：上移 / 下移 / 移除。确定打开。",
                     17, alpha = 0.95f,
                 )
                 Spacer(modifier = Modifier.height(12.dp))
@@ -3359,10 +3405,7 @@ private fun SettingsPopup(
                 }
             } else {
                 if (category == SettingsCategory.DESKTOP) {
-                    TvText(
-                        "壁纸在上面的「壁纸」入口里分静态和动态选；流畅模式开着时动态只显示海报。",
-                        17, alpha = 0.95f,
-                    )
+                    TvText("常用设置都在这里，其余在「更多设置」里。", 17, alpha = 0.95f)
                     Spacer(modifier = Modifier.height(10.dp))
                     LazyVerticalGrid(
                         columns = GridCells.Fixed(3),
@@ -3374,7 +3417,11 @@ private fun SettingsPopup(
                             DesktopSettingTile(
                                 tile = tile,
                                 smooth = smooth,
-                                firstRequester = if (tileIdx == 0) firstTileRequester else null,
+                                firstRequester = when (tileIdx) {
+                                    0 -> firstTileRequester
+                                    desktopTiles.lastIndex -> moreTileRequester
+                                    else -> null
+                                },
                             )
                         }
                     }
@@ -3388,7 +3435,7 @@ private fun SettingsPopup(
                     if (list.isEmpty()) {
                         TvText("这个分类里没有可启动的应用", 22)
                     } else {
-                        TvText("聚焦应用按菜单键：打开 / 固定到首页 / 应用信息 / 卸载（清缓存请在应用信息页里操作）", 17, alpha = 0.95f)
+                        TvText("菜单键：固定到首页 / 应用信息 / 卸载", 17, alpha = 0.95f)
                         Spacer(modifier = Modifier.height(10.dp))
                         LazyVerticalGrid(
                             columns = GridCells.Fixed(5),
@@ -3623,6 +3670,11 @@ private fun TileGlyphIcon(glyph: TileGlyph, modifier: Modifier = Modifier, tint:
                     lineTo(c.x + r * 0.3f, c.y - r * 0.08f)
                 }
                 drawPath(check, tint, style = Stroke(w))
+            }
+            TileGlyph.MORE -> {
+                drawCircle(tint, r * 0.13f, Offset(c.x - r * 0.45f, c.y))
+                drawCircle(tint, r * 0.13f, Offset(c.x, c.y))
+                drawCircle(tint, r * 0.13f, Offset(c.x + r * 0.45f, c.y))
             }
             TileGlyph.CLOCK -> {
                 drawCircle(tint, r * 0.68f, c, style = Stroke(w))
