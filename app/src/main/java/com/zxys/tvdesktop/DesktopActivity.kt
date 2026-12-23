@@ -1778,12 +1778,10 @@ private fun TvDesktopApp(prefs: Prefs, apps: List<TvApp>) {
                         factory = { ctx ->
                             LoopVideoView(ctx).apply {
                                 // Poster stays on top until the first frame is
-                                // actually rendering, then fades out; the relay
-                                // player makes loop points seamless, and the
-                                // fallback path fades the poster back in over
-                                // the rewind. Black never shows.
+                                // actually rendering, then fades out once. Loop
+                                // points are covered inside LoopVideoView by a
+                                // frozen live frame, never by this poster.
                                 onFirstFrame = { videoRevealed = true }
-                                onBeforeLoop = { videoRevealed = false }
                                 onError = { videoFailed = true }
                                 if (kind == Prefs.BgKind.VIDEO) {
                                     setSource(Uri.parse("android.resource://${ctx.packageName}/${dynVideos[dynPos].resId}"))
